@@ -1,0 +1,13 @@
+# Build output
+*.exe
+
+# Per-PC settings and state, created by TV Toggle at run time
+settings.ini
+state/
+tv-state.txt
+autostart-off
+*.log
+TvToggle.lnk
+
+# Local backups
+backup-*/
