@@ -11,6 +11,10 @@ and a TV.
 - **Turn any display on or off** from the tray menu or the Settings window. Each time TV Toggle
   turns a display off, its resolution, refresh rate, HDR state and position are saved, and they
   are restored when it is turned back on.
+- **Windows go back where they were.** For each set of displays that are on, TV Toggle remembers
+  where the windows are and puts them back when that set comes back, e.g. Discord on the right
+  monitor at the desk. Windows opened or closed in between are left as they are; a program that
+  was closed and opened again goes back to its place if that is unambiguous.
 - **Change the resolution, refresh rate, scale and HDR** of any display from the Settings window.
   A new resolution or refresh rate goes back by itself after 15 seconds unless you keep it.
 - **Keep the TV's audio output active.** While the TV is the default playback device, TV Toggle
@@ -56,8 +60,12 @@ off in the menu or in Settings).
   - *TV Audio*: turn the keep-alive on or off, choose the playback device, keep it active only
     while it is the default device or whenever it is connected, and choose the signal (a faint
     -96 dB signal, needed for Dolby Atmos, or digital silence). Shows the live status and the log.
-  - *General*: what a click on the tray icon does, start with Windows, and where the settings are
-    stored.
+  - *General*: what a click on the tray icon does, putting windows back (on/off, *Forget window
+    positions*), start with Windows, and where the settings are stored.
+
+Window positions are saved right before TV Toggle changes the displays and every 30 seconds, and
+put back about 1.5 and 4.5 seconds after the displays changed (also when they were changed
+outside TV Toggle, while it is running).
 
 Command line (do it once and exit):
 
@@ -84,6 +92,7 @@ only checked).
 | `presets.ini` | Presets (`on`, `off`, `primary`, `audioOut`, `audioIn`, and `res.<ID>`, `hz.<ID>`, `scale.<ID>`, `hdr.<ID>` for each `[name]`) |
 | `state\<ID>.txt` | Saved settings of each display, written when TV Toggle turns it off |
 | `state\<ID>.modes` | Resolutions, refresh rates and scales of each display, remembered for presets |
+| `state\<IDs>.windows` | Window positions for each set of displays that are on (e.g. `DELA1E7+DELD0D9.windows`) |
 | `audio-keepalive.log` | What the TV audio keep-alive did |
 
 ## Sources
@@ -93,6 +102,7 @@ only checked).
 | `TvToggle.cs` | Turning displays on and off, tray icon, Settings window |
 | `Presets.cs` | Presets: storage, applying, which one is in use |
 | `DisplaySettings.cs` | Resolution, refresh rate, scale and HDR of each display |
+| `WindowLayouts.cs` | Window positions for each set of displays |
 | `AudioDevices.cs` | Lists audio devices and sets the Windows default device |
 | `AudioKeepAlive.cs` | TV audio keep-alive (Windows Core Audio / WASAPI) |
 | `build.ps1` | Build script |

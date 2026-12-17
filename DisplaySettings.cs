@@ -444,6 +444,35 @@ namespace TvToggle
             Out.Log(name + ": scale " + percent + "%");
         }
 
+        // ---- layouts (used to remember window positions) ----
+
+        // The displays that are on, e.g. "DELA1E7+DELD0D9"
+        public static string LayoutKey()
+        {
+            var keys = new List<string>();
+            Native.MODE_INFO[] modes;
+            foreach (var p in Query(Native.QDC_ONLY_ACTIVE_PATHS, out modes))
+            {
+                string k = HardwareKey(p);
+                if (!keys.Contains(k)) keys.Add(k);
+            }
+            keys.Sort(StringComparer.OrdinalIgnoreCase);
+            return string.Join("+", keys.ToArray());
+        }
+
+        // Windows' desktop name (\\.\DISPLAY1) -> display ID, for the displays that are on
+        public static Dictionary<string, string> ActiveGdiNames()
+        {
+            var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            Native.MODE_INFO[] modes;
+            foreach (var p in Query(Native.QDC_ONLY_ACTIVE_PATHS, out modes))
+            {
+                string g = GdiName(p);
+                if (g != null) map[g] = HardwareKey(p);
+            }
+            return map;
+        }
+
         // ---- helpers ----
 
         static bool FindActive(string key, out Native.PATH_INFO path)

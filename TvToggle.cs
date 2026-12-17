@@ -405,6 +405,7 @@ namespace TvToggle
         public string Click = ClickSettings;
         public string ClickPresetA = "", ClickPresetB = "";        // the two presets of ClickTwo
         public string ToggleDisplay = "";                          // display ID the toggle switches ("" = automatic)
+        public bool RememberWindows = true;                        // put windows back where they were in each layout
         public string LastPreset = "";                             // the preset applied last
 
         public static string FilePath { get { return Path.Combine(App.Dir, "settings.ini"); } }
@@ -453,6 +454,11 @@ namespace TvToggle
                 else if (k.Equals("clickPresetB", StringComparison.OrdinalIgnoreCase)) s.ClickPresetB = v;
                 else if (k.Equals("lastPreset", StringComparison.OrdinalIgnoreCase)) s.LastPreset = v;
                 else if (k.Equals("toggleDisplay", StringComparison.OrdinalIgnoreCase)) s.ToggleDisplay = v;
+                else if (k.Equals("rememberWindows", StringComparison.OrdinalIgnoreCase))
+                {
+                    string b = v.ToLowerInvariant();
+                    s.RememberWindows = !(b == "off" || b == "0" || b == "false" || b == "no");
+                }
             }
             return s;
         }
@@ -484,6 +490,10 @@ namespace TvToggle
             sb.AppendLine("clickPresetB=" + ClickPresetB);
             sb.AppendLine("# The preset applied last (used to find the next one).");
             sb.AppendLine("lastPreset=" + LastPreset);
+            sb.AppendLine();
+            sb.AppendLine("# Remember where the windows are for each set of displays that are on, and put them");
+            sb.AppendLine("# back when that set comes back (on/off). Saved in state\\*.windows.");
+            sb.AppendLine("rememberWindows=" + (RememberWindows ? "on" : "off"));
             sb.AppendLine();
             sb.AppendLine("# Keep the TV's audio output active while it is the default playback device, so");
             sb.AppendLine("# Dolby Atmos / DTS:X do not cut off the start of sounds (on/off).");
@@ -799,6 +809,13 @@ namespace TvToggle
             }
             if (keep.Count == 0 && chosen.Count == 0)
                 throw new InvalidOperationException("That would turn off every display, so nothing was changed.");
+
+            // Remember where the windows are in the layout being left (the tray app puts them back
+            // when this layout comes back).
+            if (!DryRun && settings.RememberWindows)
+            {
+                try { WindowLayouts.Save(LayoutKey()); } catch { }
+            }
 
             // Save the settings of each display being turned off so they can be restored later.
             foreach (var p in leaving)
@@ -1297,6 +1314,11 @@ namespace TvToggle
         PropertiesForm props;
         bool busy;
 
+        // window positions per display layout (WindowLayouts.cs)
+        readonly System.Windows.Forms.Timer windowTimer;
+        string layoutKey;                  // the displays that are on, as last seen
+        DateTime snapshotPausedUntil;      // no saving right after a change, before the windows are put back
+
         public static int Run()
         {
             bool created;
@@ -1361,9 +1383,19 @@ namespace TvToggle
             {
                 debounce.Stop();
                 UpdateState();
+                CheckLayoutChange();
                 if (props != null && !props.IsDisposed) props.Reload();
             };
             SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
+
+            // Keep the window positions of the current layout up to date, so they are known even
+            // when the displays are changed outside TV Toggle (TV Toggle also saves them right before
+            // it changes the displays).
+            layoutKey = CurrentLayout();
+            windowTimer = new System.Windows.Forms.Timer();
+            windowTimer.Interval = 30000;
+            windowTimer.Tick += delegate { SaveWindows(); };
+            windowTimer.Start();
 
             InitAutoStart();
             UpdateState();
@@ -1568,6 +1600,59 @@ namespace TvToggle
                 missing.Enabled = false;
                 audioDeviceItem.DropDownItems.Insert(0, missing);
             }
+        }
+
+        // ---- Window positions per display layout ----
+
+        static string CurrentLayout()
+        {
+            try { return Displays.LayoutKey(); } catch { return null; }
+        }
+
+        static bool RememberWindows()
+        {
+            try { return Settings.Load().RememberWindows; } catch { return false; }
+        }
+
+        void SaveWindows()
+        {
+            if (busy || DateTime.Now < snapshotPausedUntil || !RememberWindows()) return;
+            string key = CurrentLayout();
+            if (key == null || key != layoutKey) return;   // changed, and not handled yet
+            try { WindowLayouts.Save(key); } catch { }
+        }
+
+        // After the set of displays changed (by TV Toggle or otherwise): put the windows back where
+        // they were the last time these displays were on. Twice, because Windows and the programs
+        // move windows around for a few seconds after a change.
+        void CheckLayoutChange()
+        {
+            string key = CurrentLayout();
+            if (key == null || key == layoutKey) return;
+            layoutKey = key;
+            snapshotPausedUntil = DateTime.Now.AddSeconds(15);
+            if (!RememberWindows()) return;
+            After(1500, delegate { RestoreWindows(key); });
+            After(4500, delegate { RestoreWindows(key); });
+        }
+
+        void RestoreWindows(string key)
+        {
+            if (CurrentLayout() != key) return;
+            try { WindowLayouts.Restore(key, IntPtr.Zero); } catch { }
+        }
+
+        static void After(int ms, Action action)
+        {
+            var t = new System.Windows.Forms.Timer();
+            t.Interval = ms;
+            t.Tick += delegate
+            {
+                t.Stop();
+                t.Dispose();
+                action();
+            };
+            t.Start();
         }
 
         void OnDisplayChanged(object sender, EventArgs e)
@@ -1793,6 +1878,7 @@ namespace TvToggle
         {
             SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
             debounce.Stop();
+            windowTimer.Stop();
             AudioKeepAlive.Stop();
             if (props != null && !props.IsDisposed) props.Close();
             icon.Visible = false;
@@ -1973,7 +2059,7 @@ namespace TvToggle
         // General tab
         readonly RadioButton clickSettings, clickMenu, clickToggle, clickNext, clickTwo;
         readonly ComboBox clickA, clickB, clickDisplay;
-        readonly CheckBox autoStartCheck;
+        readonly CheckBox autoStartCheck, rememberWindowsCheck;
         public Action SettingsChanged;   // the tray icon updates its tooltip and menu
         readonly Func<bool> isAutoStart;
         readonly Action<bool> setAutoStart;
@@ -2324,6 +2410,28 @@ namespace TvToggle
             autoStartCheck.Margin = new Padding(0, 0, 0, S(14));
             autoStartCheck.CheckedChanged += delegate { if (!generalLoading) this.setAutoStart(autoStartCheck.Checked); };
 
+            // window positions per display layout
+            rememberWindowsCheck = new CheckBox();
+            rememberWindowsCheck.Text = "Put windows back where they were when the displays change (remembered for each " +
+                                        "set of displays that are on; windows opened or closed in between are left as they are)";
+            rememberWindowsCheck.AutoSize = true;
+            rememberWindowsCheck.MaximumSize = new Size(S(820), 0);
+            rememberWindowsCheck.Margin = new Padding(0, 0, 0, S(4));
+            rememberWindowsCheck.CheckedChanged += delegate
+            {
+                if (generalLoading) return;
+                bool on = rememberWindowsCheck.Checked;
+                try { Settings.Update(s => s.RememberWindows = on); }
+                catch (Exception ex) { MessageBox.Show(this, ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            };
+            var forgetWindows = MakeButton("Forget window positions", S, delegate
+            {
+                if (MessageBox.Show(this, "Forget the window positions remembered for every set of displays?", App.Name,
+                        MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                WindowLayouts.Forget();
+            });
+            forgetWindows.Margin = new Padding(S(18), 0, 0, S(14));
+
             var usage = new Label();
             usage.AutoSize = true;
             usage.MaximumSize = new Size(S(820), 0);
@@ -2346,6 +2454,8 @@ namespace TvToggle
             };
 
             gen.Controls.Add(clickBox);
+            gen.Controls.Add(rememberWindowsCheck);
+            gen.Controls.Add(forgetWindows);
             gen.Controls.Add(autoStartCheck);
             gen.Controls.Add(usage);
             gen.Controls.Add(where);
@@ -3186,6 +3296,7 @@ namespace TvToggle
                 try { autoStartCheck.Checked = isAutoStart(); } catch { }
 
                 Settings s = Settings.Load();
+                rememberWindowsCheck.Checked = s.RememberWindows;
                 clickMenu.Checked = s.Click == Settings.ClickMenu;
                 clickToggle.Checked = s.Click == Settings.ClickToggle;
                 clickNext.Checked = s.Click == Settings.ClickNext;
