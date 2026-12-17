@@ -1,25 +1,28 @@
-// TV Toggle - turn your "3rd display" (every display that is not one of your main displays)
-// on and off from the notification area. Each time it is turned off, its resolution, refresh rate,
-// HDR state and position are saved, and they are restored when it is turned back on.
+// TV Toggle - turn displays on and off and switch between presets (displays, their resolution,
+// refresh rate, scale and HDR, the main display and the default audio devices) from the
+// notification area. Each time a display is turned off, its resolution, refresh rate, HDR state
+// and position are saved, and they are restored when it is turned back on.
 // While the TV is the default playback device, TV Toggle also keeps its HDMI audio output active
 // (see AudioKeepAlive.cs), so Dolby Atmos / DTS:X do not cut off the start of sounds.
 //
 // Build:  build.ps1   (uses the csc.exe that ships with the .NET Framework; nothing to install)
-// Usage:  TvToggle.exe                 stay in the notification area (left-click = toggle, right-click = menu)
-//         TvToggle.exe toggle|on|off   switch the 3rd display once and exit
-//         TvToggle.exe on|off <ID>     turn one display on or off (IDs are shown by "status")
+// Usage:  TvToggle.exe                 stay in the notification area (left-click: chosen in Settings,
+//                                      right-click: menu)
+//         TvToggle.exe toggle|on|off [<ID>]   turn a display on/off (without ID: the one chosen for
+//                                      the toggle in Settings; IDs are shown by "status")
+//         TvToggle.exe next            apply the next preset (as a left-click on the tray icon would)
 //         TvToggle.exe set <ID> [3840x2160] [120Hz] [150%] [hdr=on|off]
 //                                      change the resolution, refresh rate, scale or HDR of a display
 //         TvToggle.exe modes [<ID>]    list the resolutions, refresh rates and scales of the displays
 //         TvToggle.exe preset <NAME>   apply a preset (displays, main display, audio devices)
 //         TvToggle.exe presets         list the presets
 //         TvToggle.exe status          list displays and saved settings
-//         TvToggle.exe save            save the current settings of the 3rd display(s)
+//         TvToggle.exe save            save the current settings of the displays that are on
 //         add --dry-run to have Windows validate a display change without applying it
 //
 // Files next to the exe:
-//   settings.ini     which displays are "main" (always on); every other display is a 3rd display;
-//                    TV audio keep-alive settings (keepAudio, audioDevice, audioSignal)
+//   settings.ini     what a left-click does, the display to toggle, TV audio keep-alive settings,
+//                    and the desk displays used to make the first presets
 //   presets.ini      presets: displays to turn on/off, main display, default audio devices
 //   state\<ID>.txt   settings of each display, saved when TV Toggle turns it off
 //   state\<ID>.modes resolutions, refresh rates and scales of each display, remembered for presets
@@ -247,18 +250,40 @@ namespace TvToggle
                 switch (cmd)
                 {
                     case "tray": return TrayApp.Run();
-                    case "toggle": Displays.Toggle(); return 0;
+                    case "toggle":
                     case "on":
-                        if (arg.Length > 0) Displays.TurnOnDisplay(arg); else Displays.TurnOn();
-                        return 0;
                     case "off":
-                        if (arg.Length > 0) Displays.TurnOffDisplay(arg); else Displays.TurnOff();
+                    {
+                        // without an ID: the display chosen for the toggle in Settings > General
+                        string key = arg;
+                        if (key.Length == 0)
+                        {
+                            DisplayInfo d = Displays.ToggleTarget(Displays.Enumerate(), Settings.Load().ToggleDisplay);
+                            if (d == null) throw new InvalidOperationException("No display is connected.");
+                            key = d.Key;
+                        }
+                        if (cmd == "toggle") Displays.ToggleDisplay(key);
+                        else if (cmd == "on") Displays.TurnOnDisplay(key);
+                        else Displays.TurnOffDisplay(key);
                         return 0;
+                    }
+                    case "next":
+                    {
+                        Settings s = Settings.Load();
+                        Preset p = Presets.Next(Presets.Load(), s.Click == Settings.ClickTwo, s.ClickPresetA, s.ClickPresetB, s.LastPreset);
+                        if (p == null) throw new InvalidOperationException("There are not enough presets.");
+                        List<string> problems = Presets.Apply(p);
+                        if (!Displays.DryRun) Settings.Update(x => x.LastPreset = p.Name);
+                        if (problems.Count > 0) throw new InvalidOperationException(string.Join("\n", problems.ToArray()));
+                        Out.Log("Preset applied: " + p.Name);
+                        return 0;
+                    }
                     case "preset":
                     {
                         Preset p = Presets.Find(arg);
                         if (p == null) throw new InvalidOperationException("There is no preset named \"" + arg + "\".");
                         List<string> problems = Presets.Apply(p);
+                        if (!Displays.DryRun) Settings.Update(x => x.LastPreset = p.Name);
                         if (problems.Count > 0) throw new InvalidOperationException(string.Join("\n", problems.ToArray()));
                         Out.Log("Preset applied: " + p.Name);
                         return 0;
@@ -305,10 +330,10 @@ namespace TvToggle
                     }
                     case "list":
                     case "status": Out.Show(Displays.Report()); return 0;
-                    case "save": Out.Show(Displays.SaveActiveExtras()); return 0;
+                    case "save": Out.Show(Displays.SaveActive()); return 0;
                     default:
-                        Out.Show("Usage: TvToggle.exe [tray | toggle | on [ID] | off [ID] | set ID [WxH] [HZhz] [SCALE%] [hdr=on|off] | " +
-                                 "modes [ID] | preset NAME | presets | status | save] [--dry-run]");
+                        Out.Show("Usage: TvToggle.exe [tray | toggle [ID] | on [ID] | off [ID] | set ID [WxH] [HZhz] [SCALE%] [hdr=on|off] | " +
+                                 "modes [ID] | preset NAME | next | presets | status | save] [--dry-run]");
                         return 2;
                 }
             }
@@ -374,6 +399,14 @@ namespace TvToggle
         public bool AudioFaint = true;                             // faint signal (true) or digital silence
         public bool AudioAlways;                                   // also when it is not the default output
 
+        // What a left-click on the tray icon does
+        public const string ClickSettings = "settings", ClickMenu = "menu", ClickToggle = "toggle",
+                            ClickNext = "next", ClickTwo = "two";
+        public string Click = ClickSettings;
+        public string ClickPresetA = "", ClickPresetB = "";        // the two presets of ClickTwo
+        public string ToggleDisplay = "";                          // display ID the toggle switches ("" = automatic)
+        public string LastPreset = "";                             // the preset applied last
+
         public static string FilePath { get { return Path.Combine(App.Dir, "settings.ini"); } }
 
         public static Settings Load()
@@ -411,8 +444,25 @@ namespace TvToggle
                 {
                     s.AudioAlways = v.Equals("connected", StringComparison.OrdinalIgnoreCase);
                 }
+                else if (k.Equals("click", StringComparison.OrdinalIgnoreCase))
+                {
+                    string c = v.ToLowerInvariant();
+                    if (c == ClickSettings || c == ClickMenu || c == ClickToggle || c == ClickNext || c == ClickTwo) s.Click = c;
+                }
+                else if (k.Equals("clickPresetA", StringComparison.OrdinalIgnoreCase)) s.ClickPresetA = v;
+                else if (k.Equals("clickPresetB", StringComparison.OrdinalIgnoreCase)) s.ClickPresetB = v;
+                else if (k.Equals("lastPreset", StringComparison.OrdinalIgnoreCase)) s.LastPreset = v;
+                else if (k.Equals("toggleDisplay", StringComparison.OrdinalIgnoreCase)) s.ToggleDisplay = v;
             }
             return s;
+        }
+
+        // Change settings: load, change and save them.
+        public static void Update(Action<Settings> change)
+        {
+            Settings s = Load();
+            change(s);
+            s.Save();
         }
 
         public void Save()
@@ -421,9 +471,19 @@ namespace TvToggle
             ids.Sort(StringComparer.OrdinalIgnoreCase);
             var sb = new StringBuilder();
             sb.AppendLine("# TV Toggle settings");
-            sb.AppendLine("# Main displays always stay on. Every other display is a \"3rd display\" that");
-            sb.AppendLine("# TV Toggle turns on and off. The IDs are shown in TV Toggle > Settings > Displays.");
+            sb.AppendLine("# Desk displays: used to make the first presets (Desk and TV). The IDs are shown in");
+            sb.AppendLine("# TV Toggle > Settings > Displays.");
             sb.AppendLine("main=" + string.Join(",", ids.ToArray()));
+            sb.AppendLine();
+            sb.AppendLine("# Left-click on the tray icon: settings = open Settings, menu = show the menu,");
+            sb.AppendLine("# toggle = turn toggleDisplay on/off, next = apply the next preset,");
+            sb.AppendLine("# two = switch between clickPresetA and clickPresetB.");
+            sb.AppendLine("click=" + Click);
+            sb.AppendLine("toggleDisplay=" + ToggleDisplay);
+            sb.AppendLine("clickPresetA=" + ClickPresetA);
+            sb.AppendLine("clickPresetB=" + ClickPresetB);
+            sb.AppendLine("# The preset applied last (used to find the next one).");
+            sb.AppendLine("lastPreset=" + LastPreset);
             sb.AppendLine();
             sb.AppendLine("# Keep the TV's audio output active while it is the default playback device, so");
             sb.AppendLine("# Dolby Atmos / DTS:X do not cut off the start of sounds (on/off).");
@@ -602,13 +662,11 @@ namespace TvToggle
     }
 
     // ------------------------------------------------------------------------------------------
-    // Turning 3rd displays on and off
+    // Turning displays on and off
     // ------------------------------------------------------------------------------------------
     static partial class Displays
     {
         public static bool DryRun;
-
-        const string NotConnected = "No 3rd display is connected. Turn the TV on and check the cable.";
 
         static Settings settings = new Settings();
         static readonly Dictionary<string, Native.TARGET_DEVICE_NAME> nameCache =
@@ -640,165 +698,40 @@ namespace TvToggle
             }
         }
 
-        static bool IsExtra(Native.PATH_INFO p)
+        // ---- Turning one display on or off (left-click on the tray icon, "toggle") ----
+
+        // The display the toggle switches: the chosen one, otherwise the first display that is not
+        // one of the desk displays in settings.ini, otherwise the first display. null if there is none.
+        public static DisplayInfo ToggleTarget(List<DisplayInfo> list, string key)
         {
-            return !settings.Main.Contains(HardwareKey(p));
+            DisplayInfo d = null;
+            if (!string.IsNullOrEmpty(key)) d = list.Find(x => string.Equals(x.Key, key, StringComparison.OrdinalIgnoreCase));
+            if (d == null) d = list.Find(x => x.Connected && !x.IsMain);
+            if (d == null) d = list.Find(x => x.Connected);
+            return d;
         }
 
-        public static void Toggle()
+        // Turn a display off if it is on, on if it is off. If it is the only display that is on, the
+        // other connected displays are turned on in its place, so the screen never goes dark.
+        public static void ToggleDisplay(string key)
         {
-            Begin();
-            Native.MODE_INFO[] modes;
-            bool anyOn = false;
-            foreach (var p in Query(Native.QDC_ONLY_ACTIVE_PATHS, out modes))
-                if (IsExtra(p)) { anyOn = true; break; }
-            if (anyOn) TurnOffCore(); else TurnOnCore();
-        }
-
-        public static void TurnOn() { Begin(); TurnOnCore(); }
-        public static void TurnOff() { Begin(); TurnOffCore(); }
-
-        static void TurnOffCore()
-        {
-            Native.MODE_INFO[] modes;
-            Native.PATH_INFO[] active = Query(Native.QDC_ONLY_ACTIVE_PATHS, out modes);
-
-            var keep = new List<Native.PATH_INFO>();
-            var off = new List<Native.PATH_INFO>();
-            foreach (var p in active) { if (IsExtra(p)) off.Add(p); else keep.Add(p); }
-
-            if (off.Count == 0) { Out.Log("The 3rd display is already off."); return; }
-            if (keep.Count == 0)
+            List<DisplayInfo> list = Enumerate();
+            DisplayInfo d = list.Find(x => string.Equals(x.Key, key, StringComparison.OrdinalIgnoreCase));
+            if (d == null || !d.Connected) throw new InvalidOperationException((d != null ? d.Name : key) + " is not connected.");
+            if (!d.Active)
             {
-                // Only 3rd displays are on (e.g. after a TV preset turned the main displays off):
-                // turn the main displays back on as they are turned off.
-                var offKeys = new List<string>();
-                foreach (var p in off) offKeys.Add(HardwareKey(p));
-                string primary = null;
-                foreach (string k in settings.Main) { primary = k; break; }
-                SetDisplays(new List<string>(settings.Main), offKeys, primary);
+                SetDisplays(new[] { key }, null, null);
                 return;
             }
-
-            // Save each display's current settings so they can be restored when it is turned back on.
-            foreach (var p in off)
+            if (list.Exists(x => x.Active && x != d))
             {
-                DisplayState st = CaptureState(p, modes);
-                if (st == null) continue;
-                if (DryRun) Out.Log("[validate] would save " + st.Name + ": " + st.Summary());
-                else st.Save(StateFile(st.Key));
-            }
-
-            // 1) keep the remaining displays exactly as they are
-            Native.MODE_INFO[] newModes;
-            Native.PATH_INFO[] paths = Remap(keep, modes, out newModes);
-            int r1 = Apply("off/current-layout", paths, newModes,
-                Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_ALLOW_CHANGES | Native.SDC_SAVE_TO_DATABASE);
-            if (r1 == 0) { Done("off"); return; }
-
-            // 2) use the layout Windows remembers for this set of displays
-            int r2 = Apply("off/saved-layout", StripModes(keep), null,
-                Native.SDC_TOPOLOGY_SUPPLIED | Native.SDC_ALLOW_PATH_ORDER_CHANGES);
-            if (r2 == 0) { Done("off"); return; }
-
-            throw new Win32Exception(r1, "Windows refused the display change (error " + r1 + " / " + r2 + ").");
-        }
-
-        static void TurnOnCore()
-        {
-            Native.MODE_INFO[] modes;
-            Native.PATH_INFO[] active = Query(Native.QDC_ONLY_ACTIVE_PATHS, out modes);
-
-            var basePaths = new List<Native.PATH_INFO>();
-            var activeTargets = new HashSet<string>();
-            foreach (var p in active)
-            {
-                activeTargets.Add(TargetKey(p));
-                if (DryRun && IsExtra(p)) continue; // validate as if it were off
-                basePaths.Add(p);
-            }
-
-            // Pick a free video output (source) for every 3rd display that is connected but off.
-            Native.MODE_INFO[] allModes;
-            Native.PATH_INFO[] all = Query(Native.QDC_ALL_PATHS, out allModes);
-            var chosen = new List<Native.PATH_INFO>();
-            var used = new List<Native.PATH_INFO>(basePaths);
-            var done = new HashSet<string>();
-            var waiting = new HashSet<string>();
-            foreach (var p in all)
-            {
-                if (p.targetInfo.targetAvailable == 0 || !IsExtra(p)) continue;
-                string tk = TargetKey(p);
-                if (done.Contains(tk)) continue;
-                if (!DryRun && activeTargets.Contains(tk)) { done.Add(tk); continue; }
-                waiting.Add(tk);
-                if (SourceInUse(used, p)) continue;
-                var c = p;
-                c.flags = Native.DISPLAYCONFIG_PATH_ACTIVE;
-                c.sourceInfo.modeInfoIdx = Native.MODE_IDX_INVALID;
-                c.targetInfo.modeInfoIdx = Native.MODE_IDX_INVALID;
-                chosen.Add(c);
-                used.Add(c);
-                done.Add(tk);
-                waiting.Remove(tk);
-            }
-
-            if (done.Count == 0 && waiting.Count == 0) throw new InvalidOperationException(NotConnected);
-            if (chosen.Count == 0)
-            {
-                if (waiting.Count > 0) throw new InvalidOperationException("The graphics card has no free output for the 3rd display.");
-                Out.Log("The 3rd display is already on.");
+                SetDisplays(null, new[] { key }, null);
                 return;
             }
-
-            // 0) restore the settings saved when each display was turned off
-            var states = new List<DisplayState>();
-            Native.MODE_INFO[] baseModes;
-            var exact = new List<Native.PATH_INFO>(Remap(basePaths, modes, out baseModes));
-            var modeList = new List<Native.MODE_INFO>(baseModes);
-            int savedCount = 0;
-            foreach (var c in chosen)
-            {
-                DisplayState st = DisplayState.Load(StateFile(HardwareKey(c)));
-                if (st == null && DryRun) st = FindActiveState(active, modes, TargetKey(c));
-                states.Add(st);
-                var p = c;
-                if (st != null) { savedCount++; ApplyState(ref p, st, modeList); }
-                exact.Add(p);
-            }
-            if (savedCount > 0)
-            {
-                int r0 = savedCount == chosen.Count
-                    ? Apply("on/restore-exact", exact.ToArray(), modeList.ToArray(),
-                        Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_SAVE_TO_DATABASE)
-                    : -1;
-                if (r0 != 0)
-                    r0 = Apply("on/restore-adjusted", exact.ToArray(), modeList.ToArray(),
-                        Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_ALLOW_CHANGES | Native.SDC_SAVE_TO_DATABASE);
-                if (r0 == 0) { AfterOn(chosen, states); return; }
-            }
-
-            // 1) the layout Windows remembers from the last time these displays were used together
-            var topo = new List<Native.PATH_INFO>(basePaths);
-            topo.AddRange(chosen);
-            int r1 = Apply("on/saved-layout", StripModes(topo), null,
-                Native.SDC_TOPOLOGY_SUPPLIED | Native.SDC_ALLOW_PATH_ORDER_CHANGES);
-            if (r1 == 0) { AfterOn(chosen, states); return; }
-
-            // 2) keep the current displays as they are and let Windows pick the new display's mode
-            Native.MODE_INFO[] curModes;
-            var withNew = new List<Native.PATH_INFO>(Remap(basePaths, modes, out curModes));
-            withNew.AddRange(chosen);
-            int r2 = Apply("on/current-layout", withNew.ToArray(), curModes,
-                Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_ALLOW_CHANGES | Native.SDC_SAVE_TO_DATABASE);
-            if (r2 == 0) { AfterOn(chosen, states); return; }
-
-            // 3) let Windows pick every mode
-            int r3 = Apply("on/auto-modes", StripModes(topo), null,
-                Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_ALLOW_CHANGES | Native.SDC_SAVE_TO_DATABASE);
-            if (r3 == 0) { AfterOn(chosen, states); return; }
-
-            throw new Win32Exception(r1, "Windows refused the display change (error " + r1 + " / " + r2 + " / " + r3 + ").");
+            var others = new List<string>();
+            foreach (DisplayInfo x in list) if (x.Connected && x != d) others.Add(x.Key);
+            if (others.Count == 0) throw new InvalidOperationException(d.Name + " is the only display, so it stays on.");
+            SetDisplays(others, new[] { key }, null);
         }
 
         // ---- Turning any display on or off (presets, single displays) ----
@@ -809,7 +742,7 @@ namespace TvToggle
         // Turns on the displays in turnOn and turns off the displays in turnOff (display IDs); every
         // other display stays as it is. primary: the display that becomes the Windows main display
         // (null = keep the current one if it stays on). Settings of displays that are turned off are
-        // saved and restored when they are turned on again, as with the 3rd display.
+        // saved and restored when they are turned on again.
         public static void SetDisplays(ICollection<string> turnOn, ICollection<string> turnOff, string primary)
         {
             Begin();
@@ -1012,31 +945,6 @@ namespace TvToggle
             p.flags = (st.PathFlags & ~Native.DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE) | Native.DISPLAYCONFIG_PATH_ACTIVE;
         }
 
-        static void AfterOn(List<Native.PATH_INFO> chosen, List<DisplayState> states)
-        {
-            for (int i = 0; i < chosen.Count; i++)
-            {
-                DisplayState st = states[i];
-                if (st != null && st.Hdr >= 0) RestoreHdr(HardwareKey(chosen[i]), st.Hdr, st.Name);
-            }
-            if (!DryRun)
-            {
-                Native.MODE_INFO[] modes;
-                foreach (var p in Query(Native.QDC_ONLY_ACTIVE_PATHS, out modes))
-                {
-                    if (!IsExtra(p)) continue;
-                    DisplayState now = CaptureState(p, modes);
-                    if (now != null) Out.Log("Now: " + now.Name + " " + now.Summary());
-                }
-            }
-            Done("on");
-        }
-
-        static void Done(string state)
-        {
-            Out.Log((DryRun ? "[validate only] " : "") + "3rd display turned " + state + ".");
-        }
-
         // ---- HDR ----
 
         static void RestoreHdr(string key, int want, string name)
@@ -1151,46 +1059,39 @@ namespace TvToggle
             return result;
         }
 
-        public static List<DisplayInfo> ConnectedExtras()
-        {
-            var r = new List<DisplayInfo>();
-            foreach (var d in Enumerate()) if (d.Connected && !d.IsMain) r.Add(d);
-            return r;
-        }
-
         public static string Report()
         {
             var sb = new StringBuilder();
             List<DisplayInfo> list = Enumerate();
-            sb.AppendLine("Main displays: " + string.Join(", ", new List<string>(settings.Main).ToArray()));
-            sb.AppendLine("(* = 3rd display, turned on/off by TV Toggle)");
+            string primary = PrimaryKey();
             foreach (var d in list)
             {
-                sb.Append(d.IsMain ? "  " : "* ");
+                sb.Append(string.Equals(d.Key, primary, StringComparison.OrdinalIgnoreCase) ? "* " : "  ");
                 sb.Append(d.Name + "  [" + d.StatusText + "]");
                 if (d.Connected) sb.Append("  " + OutputName(d.OutputTech));
                 if (d.Current != null) sb.Append("  now: " + d.Current.Short());
                 if (d.Saved != null) sb.Append("  saved: " + d.Saved.Summary());
                 sb.AppendLine("   (ID " + d.Key + ")");
             }
+            sb.AppendLine("(* = Windows main display)");
             return sb.ToString();
         }
 
-        public static string SaveActiveExtras()
+        // Save the current settings of every display that is on (they are restored when TV Toggle
+        // turns the display on again).
+        public static string SaveActive()
         {
             Begin();
             Native.MODE_INFO[] modes;
             var sb = new StringBuilder();
             foreach (var p in Query(Native.QDC_ONLY_ACTIVE_PATHS, out modes))
             {
-                if (!IsExtra(p)) continue;
                 DisplayState st = CaptureState(p, modes);
                 if (st == null) continue;
                 st.Save(StateFile(st.Key));
                 sb.AppendLine("Saved " + st.Name + ": " + st.Summary());
             }
-            if (sb.Length == 0) throw new InvalidOperationException("No 3rd display is on, so there is nothing to save.");
-            return sb.ToString();
+            return sb.Length > 0 ? sb.ToString() : "No display is on.";
         }
 
         public static string OutputName(uint tech)
@@ -1383,7 +1284,13 @@ namespace TvToggle
         readonly ToolStripMenuItem displaysItem;
         readonly ToolStripMenuItem presetHeader;
         readonly List<ToolStripItem> presetItems = new List<ToolStripItem>();
-        string lastPreset;
+        readonly ToolStripMenuItem settingsItem;
+
+        // the preset applied last (kept in settings.ini, also across restarts and renames)
+        static string LastPreset
+        {
+            get { try { return Settings.Load().LastPreset; } catch { return ""; } }
+        }
         readonly Icon iconOn, iconOff;
         readonly System.Threading.SynchronizationContext ui;
         readonly System.Windows.Forms.Timer debounce;
@@ -1411,8 +1318,8 @@ namespace TvToggle
             iconOff = MakeIcon(false);
 
             var menu = new ContextMenuStrip();
-            toggleItem = new ToolStripMenuItem("Toggle 3rd display", null, delegate { Toggle(); });
-            toggleItem.Font = new Font(toggleItem.Font, FontStyle.Bold);
+            toggleItem = new ToolStripMenuItem("Toggle display", null, delegate { Toggle(); });
+            settingsItem = new ToolStripMenuItem("Settings...", null, delegate { ShowProperties(); });
             autoStartItem = new ToolStripMenuItem("Start with Windows", null, delegate { SetAutoStart(!autoStartItem.Checked); });
             audioStatusItem = new ToolStripMenuItem("TV audio");
             audioStatusItem.Enabled = false;
@@ -1434,7 +1341,7 @@ namespace TvToggle
             menu.Items.Add(keepAudioItem);
             menu.Items.Add(audioDeviceItem);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Settings...", null, delegate { ShowProperties(); });
+            menu.Items.Add(settingsItem);
             menu.Items.Add(autoStartItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { ExitThread(); });
@@ -1445,7 +1352,7 @@ namespace TvToggle
             icon.ContextMenuStrip = menu;
             icon.Icon = iconOff;
             icon.Text = App.Name;
-            icon.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Toggle(); };
+            icon.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) OnLeftClick(); };
             icon.Visible = true;
 
             debounce = new System.Windows.Forms.Timer();
@@ -1486,11 +1393,13 @@ namespace TvToggle
                 none.Enabled = false;
                 presetItems.Add(none);
             }
+            Preset current = null;
+            try { current = Presets.Current(list, LastPreset); } catch { }
             foreach (Preset p in list)
             {
                 Preset preset = p;
                 var item = new ToolStripMenuItem(p.Name.Replace("&", "&&"), null, delegate { ApplyPreset(preset); });
-                item.Checked = string.Equals(p.Name, lastPreset, StringComparison.OrdinalIgnoreCase);
+                item.Checked = p == current;
                 item.Enabled = !busy;
                 presetItems.Add(item);
             }
@@ -1508,7 +1417,7 @@ namespace TvToggle
             try { turnedOn = Presets.ApplyDisplays(p); }
             catch (Exception ex) { problems.Add(ex.Message); }
             problems.AddRange(Presets.ApplySettings(p));
-            lastPreset = p.Name;
+            try { Settings.Update(s => s.LastPreset = p.Name); } catch { }
             UpdateState();
 
             // The audio devices may have to wait for the TV's HDMI audio to appear: do that in the background.
@@ -1667,13 +1576,68 @@ namespace TvToggle
             if (ui != null) ui.Post(delegate { debounce.Stop(); debounce.Start(); }, null);
         }
 
+        // ---- Left-click on the tray icon (chosen in Settings > General) ----
+
+        void OnLeftClick()
+        {
+            Settings s;
+            try { s = Settings.Load(); } catch { s = new Settings(); }
+            switch (s.Click)
+            {
+                case Settings.ClickMenu: ShowMenu(); break;
+                case Settings.ClickToggle: Toggle(); break;
+                case Settings.ClickNext:
+                case Settings.ClickTwo: ApplyNextPreset(s); break;
+                default: ShowProperties(); break;
+            }
+        }
+
+        void ApplyNextPreset(Settings s)
+        {
+            if (busy) return;
+            Preset next = null;
+            try
+            {
+                next = Presets.Next(Presets.Load(), s.Click == Settings.ClickTwo, s.ClickPresetA, s.ClickPresetB, s.LastPreset);
+            }
+            catch (Exception ex)
+            {
+                icon.ShowBalloonTip(5000, App.Name, ex.Message, ToolTipIcon.Warning);
+                return;
+            }
+            if (next == null)
+            {
+                icon.ShowBalloonTip(5000, App.Name, s.Click == Settings.ClickTwo
+                    ? "Make two presets to switch between them." : "Make a preset first.", ToolTipIcon.Info);
+                ShowProperties();
+                return;
+            }
+            ApplyPreset(next);
+        }
+
+        // NotifyIcon has no public way to open its menu at the icon; this is what a right-click does.
+        void ShowMenu()
+        {
+            try
+            {
+                typeof(NotifyIcon).GetMethod("ShowContextMenu",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).Invoke(icon, null);
+            }
+            catch
+            {
+                icon.ContextMenuStrip.Show(Cursor.Position);
+            }
+        }
+
         void Toggle()
         {
             if (busy) return;
             busy = true;
             try
             {
-                Displays.Toggle();
+                DisplayInfo d = Displays.ToggleTarget(Displays.Enumerate(), Settings.Load().ToggleDisplay);
+                if (d == null) throw new InvalidOperationException("No display is connected.");
+                Displays.ToggleDisplay(d.Key);
             }
             catch (Exception ex)
             {
@@ -1691,6 +1655,7 @@ namespace TvToggle
             if (props == null || props.IsDisposed)
             {
                 props = new PropertiesForm(() => IsAutoStart(), on => SetAutoStart(on), p => ApplyPreset(p));
+                props.SettingsChanged = delegate { UpdateState(); };
                 props.FormClosed += delegate { props = null; UpdateState(); };
                 props.Show();
             }
@@ -1703,43 +1668,86 @@ namespace TvToggle
 
         void UpdateState()
         {
+            // the display the toggle switches (Settings > General): its state in the icon and tooltip
             string text;
             try
             {
-                List<DisplayInfo> extras = Displays.ConnectedExtras();
-                if (extras.Count == 0)
+                List<DisplayInfo> list = Displays.Enumerate();
+                DisplayInfo t = Displays.ToggleTarget(list, Settings.Load().ToggleDisplay);
+                if (t == null)
                 {
                     icon.Icon = iconOff;
-                    text = App.Name + "\nNo 3rd display connected";
-                    toggleItem.Text = "No 3rd display connected";
+                    text = App.Name;
+                    toggleItem.Text = "No display connected";
                     toggleItem.Enabled = false;
                 }
                 else
                 {
-                    DisplayInfo first = extras[0];
-                    string label = extras.Count == 1 ? first.Name : "3rd displays";
-                    DisplayInfo on = extras.Find(d => d.Active);
-                    if (on != null)
+                    string label = t.Name.Replace("&", "&&");
+                    if (!t.Connected)
+                    {
+                        icon.Icon = iconOff;
+                        text = t.Name + ": not connected";
+                        toggleItem.Text = t.Name.Replace("&", "&&") + " is not connected";
+                        toggleItem.Enabled = false;
+                    }
+                    else if (t.Active)
                     {
                         icon.Icon = iconOn;
-                        text = label + ": On" + (on.Current != null ? "\n" + on.Current.Short() : "") + "\nClick to turn off";
-                        bool mainOn = Displays.Enumerate().Exists(d => d.IsMain && d.Active);
-                        toggleItem.Text = (mainOn ? "Turn off " : "Main displays on, turn off ") + label.Replace("&", "&&");
+                        text = t.Name + ": On" + (t.Current != null ? " " + t.Current.Short() : "");
+                        bool othersOn = list.Exists(d => d.Active && d != t);
+                        toggleItem.Text = othersOn ? "Turn off " + label : "Turn off " + label + ", turn the others on";
+                        toggleItem.Enabled = true;
                     }
                     else
                     {
                         icon.Icon = iconOff;
-                        text = label + ": Off\nClick to turn on";
-                        toggleItem.Text = "Turn on " + label.Replace("&", "&&");
+                        text = t.Name + ": Off";
+                        toggleItem.Text = "Turn on " + label;
+                        toggleItem.Enabled = true;
                     }
-                    toggleItem.Enabled = true;
                 }
             }
             catch (Exception ex)
             {
                 text = App.Name + ": " + ex.Message;
             }
-            icon.Text = text.Length > 63 ? text.Substring(0, 63) : text;
+
+            // what a left-click does: in the tooltip and as the bold menu item
+            string click = Settings.ClickSettings;
+            try { click = Settings.Load().Click; } catch { }
+            string hint;
+            switch (click)
+            {
+                case Settings.ClickMenu: hint = ""; break;
+                case Settings.ClickToggle:
+                    hint = !toggleItem.Enabled ? "" : "Click: " + (toggleItem.Text.StartsWith("Turn on") ? "turn on" : "turn off");
+                    break;
+                case Settings.ClickNext: hint = "Click: next preset"; break;
+                case Settings.ClickTwo: hint = "Click: switch preset"; break;
+                default: hint = "Click: settings"; break;
+            }
+            SetBold(toggleItem, click == Settings.ClickToggle);
+            SetBold(settingsItem, click == Settings.ClickSettings);
+
+            string preset = null;
+            try
+            {
+                Preset cur = Presets.Current(Presets.Load(), LastPreset);
+                if (cur != null) preset = "Preset: " + cur.Name;
+            }
+            catch { }
+            var lines = new List<string>();
+            if (preset != null) lines.Add(preset);
+            lines.Add(text);
+            if (hint.Length > 0) lines.Add(hint);
+            string tip = string.Join("\n", lines.ToArray());
+            icon.Text = tip.Length > 63 ? tip.Substring(0, 63) : tip;
+        }
+
+        static void SetBold(ToolStripMenuItem item, bool bold)
+        {
+            if (item.Font.Bold != bold) item.Font = new Font(item.Font, bold ? FontStyle.Bold : FontStyle.Regular);
         }
 
         // ---- Start with Windows (HKCU Run) ----
@@ -1937,7 +1945,6 @@ namespace TvToggle
         readonly ListView list;
         readonly TextBox details;
         readonly Button forgetButton, turnOnButton, turnOffButton;
-        bool loading;
 
         // Presets tab
         List<Preset> presets = new List<Preset>();
@@ -1964,7 +1971,10 @@ namespace TvToggle
         bool audioLoading;
 
         // General tab
+        readonly RadioButton clickSettings, clickMenu, clickToggle, clickNext, clickTwo;
+        readonly ComboBox clickA, clickB, clickDisplay;
         readonly CheckBox autoStartCheck;
+        public Action SettingsChanged;   // the tray icon updates its tooltip and menu
         readonly Func<bool> isAutoStart;
         readonly Action<bool> setAutoStart;
         bool generalLoading;
@@ -2036,7 +2046,10 @@ namespace TvToggle
             listButtons.Dock = DockStyle.Fill;
             listButtons.AutoSize = true;
             listButtons.Margin = new Padding(0, S(6), 0, 0);
-            listButtons.Controls.Add(MakeButton("New", S, delegate { NewPreset(); }));
+            Button newButton = MakeButton("New from current setup", S, delegate { NewPreset(); });
+            new ToolTip().SetToolTip(newButton, "Makes a preset of what is set now: displays on/off, main display, " +
+                "resolution, refresh rate, scale, HDR, playback and recording device.");
+            listButtons.Controls.Add(newButton);
             listButtons.Controls.Add(MakeButton("Copy", S, delegate { CopyPreset(); }));
             listButtons.Controls.Add(MakeButton("Delete", S, delegate { DeletePreset(); }));
             listButtons.Controls.Add(MakeButton("Up", S, delegate { MovePreset(-1); }));
@@ -2271,6 +2284,40 @@ namespace TvToggle
             gen.FlowDirection = FlowDirection.TopDown;
             gen.WrapContents = false;
 
+            // what a left-click on the tray icon does
+            clickSettings = new RadioButton();
+            clickSettings.Text = "Open Settings";
+            clickMenu = new RadioButton();
+            clickMenu.Text = "Show the menu";
+            clickToggle = new RadioButton();
+            clickToggle.Text = "Turn a display on or off (if it is the only one on, the others are turned on instead):";
+            clickNext = new RadioButton();
+            clickNext.Text = "Apply the next preset (in the order of the Presets tab, then back to the first)";
+            clickTwo = new RadioButton();
+            clickTwo.Text = "Switch between two presets:";
+            GroupBox clickBox = MakeGroup("When the tray icon is clicked", S, clickSettings, clickMenu, clickToggle, clickNext, clickTwo);
+            FlowLayoutPanel clickFlow = (FlowLayoutPanel)clickBox.Controls[0];
+
+            clickDisplay = ModeCombo(S, 300);
+            FlowLayoutPanel displayRow = Row(S, clickDisplay);
+            displayRow.Dock = DockStyle.None;
+            displayRow.Margin = new Padding(S(18), 0, 0, S(4));
+            clickFlow.Controls.Add(displayRow);
+            clickFlow.Controls.SetChildIndex(displayRow, clickFlow.Controls.IndexOf(clickToggle) + 1);
+
+            clickA = ModeCombo(S, 220);
+            clickB = ModeCombo(S, 220);
+            FlowLayoutPanel twoRow = Row(S, clickA, ModeLabel("and", S), clickB);
+            twoRow.Dock = DockStyle.None;
+            twoRow.Margin = new Padding(S(18), 0, 0, S(4));
+            clickFlow.Controls.Add(twoRow);
+            clickBox.Dock = DockStyle.None;
+            foreach (RadioButton rb in new[] { clickSettings, clickMenu, clickToggle, clickNext, clickTwo })
+                rb.CheckedChanged += (s, e) => { if (((RadioButton)s).Checked) SaveClick(); };
+            clickA.SelectionChangeCommitted += delegate { SaveClick(); };
+            clickB.SelectionChangeCommitted += delegate { SaveClick(); };
+            clickDisplay.SelectionChangeCommitted += delegate { SaveClick(); };
+
             autoStartCheck = new CheckBox();
             autoStartCheck.Text = "Start TV Toggle with Windows";
             autoStartCheck.AutoSize = true;
@@ -2281,8 +2328,8 @@ namespace TvToggle
             usage.AutoSize = true;
             usage.MaximumSize = new Size(S(820), 0);
             usage.Margin = new Padding(0, 0, 0, S(14));
-            usage.Text = "Tray icon: left-click turns the 3rd display on or off. Right-click opens the menu, " +
-                         "where you can also turn the TV audio keep-alive on or off and open these settings.";
+            usage.Text = "Right-click on the tray icon opens the menu: presets, turning single displays on or off, " +
+                         "the TV audio keep-alive and these settings.";
 
             var where = new Label();
             where.AutoSize = true;
@@ -2298,6 +2345,7 @@ namespace TvToggle
                 try { Process.Start("explorer.exe", "\"" + App.Dir.TrimEnd('\\') + "\""); } catch { }
             };
 
+            gen.Controls.Add(clickBox);
             gen.Controls.Add(autoStartCheck);
             gen.Controls.Add(usage);
             gen.Controls.Add(where);
@@ -2350,15 +2398,12 @@ namespace TvToggle
             intro.AutoSize = true;
             intro.Dock = DockStyle.Fill;
             intro.Margin = new Padding(0, 0, 0, S(8));
-            intro.Text = "Checked displays are 3rd displays: the toggle (left-click on the tray icon) turns them on and off. " +
-                         "Unchecked displays are main displays, which the toggle leaves on. Any display can also be turned " +
-                         "off with the buttons below or a preset; its resolution, refresh rate, HDR and position come back " +
-                         "when it is turned on again.";
+            intro.Text = "Turn any display on or off, and change its resolution, refresh rate, scale and HDR. When TV Toggle " +
+                         "turns a display off, its settings and position are saved and come back when it is turned on again.";
 
             list = new ListView();
             list.Dock = DockStyle.Fill;
             list.View = View.Details;
-            list.CheckBoxes = true;
             list.FullRowSelect = true;
             list.HideSelection = false;
             list.MultiSelect = false;
@@ -2368,7 +2413,6 @@ namespace TvToggle
             list.Columns.Add("Current");
             list.Columns.Add("Saved settings");
             list.Columns.Add("Saved at");
-            list.ItemChecked += OnItemChecked;
             list.SelectedIndexChanged += delegate { ShowDetails(); };
 
             details = new TextBox();
@@ -2417,6 +2461,7 @@ namespace TvToggle
             tabs.TabPages.Add(displaysPage);
             tabs.TabPages.Add(audioPage);
             tabs.TabPages.Add(generalPage);
+            tabs.SelectedIndexChanged += delegate { if (tabs.SelectedTab == generalPage) ReloadGeneral(); };
 
             // ================= window =================
             var close = new Button();
@@ -2878,8 +2923,20 @@ namespace TvToggle
                 presetName.Text = p.Name;
                 return;
             }
+            string oldName = p.Name;
             p.Name = name;
             SavePresets();
+            // keep the tray click settings pointing at the renamed preset
+            try
+            {
+                Settings.Update(s =>
+                {
+                    if (string.Equals(s.ClickPresetA, oldName, StringComparison.OrdinalIgnoreCase)) s.ClickPresetA = name;
+                    if (string.Equals(s.ClickPresetB, oldName, StringComparison.OrdinalIgnoreCase)) s.ClickPresetB = name;
+                    if (string.Equals(s.LastPreset, oldName, StringComparison.OrdinalIgnoreCase)) s.LastPreset = name;
+                });
+            }
+            catch { }
             int index = presets.IndexOf(p);
             if (index >= 0 && index < presetList.Items.Count)
             {
@@ -3124,9 +3181,77 @@ namespace TvToggle
         void ReloadGeneral()
         {
             generalLoading = true;
-            try { autoStartCheck.Checked = isAutoStart(); }
+            try
+            {
+                try { autoStartCheck.Checked = isAutoStart(); } catch { }
+
+                Settings s = Settings.Load();
+                clickMenu.Checked = s.Click == Settings.ClickMenu;
+                clickToggle.Checked = s.Click == Settings.ClickToggle;
+                clickNext.Checked = s.Click == Settings.ClickNext;
+                clickTwo.Checked = s.Click == Settings.ClickTwo;
+                clickSettings.Checked = !clickMenu.Checked && !clickToggle.Checked && !clickNext.Checked && !clickTwo.Checked;
+
+                var names = new List<string>();
+                try { foreach (Preset p in Presets.Load()) names.Add(p.Name); } catch { }
+                FillPresetCombo(clickA, names, s.ClickPresetA, 0);
+                FillPresetCombo(clickB, names, s.ClickPresetB, 1);
+
+                // every display TV Toggle knows; the chosen one, or the automatic choice
+                var displays = new List<DisplayInfo>();
+                try { displays = Displays.Enumerate(); } catch { }
+                DisplayInfo target = Displays.ToggleTarget(displays, s.ToggleDisplay);
+                var choices = new List<Choice>();
+                foreach (DisplayInfo d in displays)
+                    choices.Add(new Choice(d.Name + "  (" + d.Key + (d.Connected ? "" : ", not connected") + ")", d.Key));
+                SetChoices(clickDisplay, choices, target != null ? target.Key : null);
+                UpdateClickControls();
+            }
             catch { }
             finally { generalLoading = false; }
+        }
+
+        // the named preset, or the preset at fallbackIndex if it doesn't exist
+        static void FillPresetCombo(ComboBox combo, List<string> names, string name, int fallbackIndex)
+        {
+            combo.BeginUpdate();
+            combo.Items.Clear();
+            foreach (string n in names) combo.Items.Add(n);
+            combo.EndUpdate();
+            int i = names.FindIndex(n => string.Equals(n, name, StringComparison.OrdinalIgnoreCase));
+            if (i < 0 && names.Count > 0) i = Math.Min(fallbackIndex, names.Count - 1);
+            combo.SelectedIndex = i;
+        }
+
+        void SaveClick()
+        {
+            if (generalLoading) return;
+            string mode = clickMenu.Checked ? Settings.ClickMenu
+                        : clickToggle.Checked ? Settings.ClickToggle
+                        : clickNext.Checked ? Settings.ClickNext
+                        : clickTwo.Checked ? Settings.ClickTwo
+                        : Settings.ClickSettings;
+            string a = clickA.SelectedItem as string ?? "", b = clickB.SelectedItem as string ?? "";
+            string display = ChoiceText(clickDisplay) ?? "";
+            try
+            {
+                Settings.Update(s =>
+                {
+                    s.Click = mode;
+                    s.ClickPresetA = a;
+                    s.ClickPresetB = b;
+                    s.ToggleDisplay = display;
+                });
+            }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            UpdateClickControls();
+            if (SettingsChanged != null) SettingsChanged();
+        }
+
+        void UpdateClickControls()
+        {
+            clickA.Enabled = clickB.Enabled = clickTwo.Checked;
+            clickDisplay.Enabled = clickToggle.Checked;
         }
 
         string SelectedKey()
@@ -3143,14 +3268,12 @@ namespace TvToggle
             try { infos = Displays.Enumerate(); }
             catch (Exception ex) { details.Text = "Error: " + ex.Message; return; }
 
-            loading = true;
             list.BeginUpdate();
             list.Items.Clear();
             ListViewItem select = null;
             foreach (var d in infos)
             {
                 var it = new ListViewItem(d.Name);
-                it.Checked = !d.IsMain;
                 it.SubItems.Add(d.Connected ? Displays.OutputName(d.OutputTech) : "-");
                 it.SubItems.Add(d.StatusText);
                 it.SubItems.Add(d.Current != null ? d.Current.Short() : "-");
@@ -3158,37 +3281,16 @@ namespace TvToggle
                 it.SubItems.Add(d.Saved != null ? d.Saved.SavedAt.ToString("yyyy-MM-dd HH:mm") : "-");
                 it.Tag = d;
                 list.Items.Add(it);
-                if (selectedKey != null ? d.Key == selectedKey : (select == null && !d.IsMain)) select = it;
+                if (selectedKey != null && d.Key == selectedKey) select = it;
             }
             foreach (ColumnHeader c in list.Columns) c.Width = -2;
             list.EndUpdate();
-            loading = false;
 
             if (select == null && list.Items.Count > 0) select = list.Items[0];
             if (select != null) select.Selected = true;
             ShowDetails();
         }
 
-        void OnItemChecked(object sender, ItemCheckedEventArgs e)
-        {
-            if (loading) return;
-            var d = e.Item.Tag as DisplayInfo;
-            if (d == null) return;
-            bool makeMain = !e.Item.Checked;
-            try
-            {
-                Settings s = Settings.Load();
-                if (s.Main.Contains(d.Key) == makeMain) return;
-                if (makeMain) s.Main.Add(d.Key); else s.Main.Remove(d.Key);
-                s.Save();
-                d.IsMain = makeMain;
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show(this, ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
-            }
-            ShowDetails();
-        }
 
         void ForgetSelected()
         {
@@ -3222,7 +3324,6 @@ namespace TvToggle
 
             var sb = new StringBuilder();
             sb.AppendLine(d.Name + "   (ID " + d.Key + ")");
-            sb.AppendLine("Role:          " + (d.IsMain ? "Main display - the toggle leaves it on" : "3rd display - turned on/off by the toggle"));
             sb.AppendLine("Status:        " + d.StatusText + (d.Connected ? "  via " + Displays.OutputName(d.OutputTech) : ""));
             if (d.DevicePath.Length > 0) sb.AppendLine("Device path:   " + d.DevicePath);
             sb.AppendLine();
@@ -3238,7 +3339,7 @@ namespace TvToggle
                 AppendState(sb, d.Saved, true);
                 forgetButton.Enabled = true;
             }
-            else if (!d.IsMain)
+            else
             {
                 sb.AppendLine("Saved settings: none yet - they are saved when TV Toggle turns this display off.");
             }

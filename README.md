@@ -1,16 +1,16 @@
 # TV Toggle
 
-A small Windows tray app for a PC that is connected to a TV as a "3rd display".
+A small Windows tray app to switch between display setups, for example between the desk monitors
+and a TV.
 
-- **Turn the TV on and off as a display** with one click on the tray icon. Each time it is turned
-  off, its resolution, refresh rate, HDR state and position are saved, and they are restored when
-  it is turned back on.
 - **Presets** for the whole setup: which displays to turn on and off, which one becomes the main
   display, the resolution, refresh rate, scale and HDR of each display, and the default playback
   and recording devices. For example *TV*: TV on as the main display at 4K 120 Hz with HDR,
-  desk monitors off, sound to the TV; *Desk*: the opposite. Pick one from the tray menu.
-- **Turn any display on or off**, not only the TV, from the tray menu or the Settings window.
-  Its settings are restored the same way when it comes back on.
+  desk monitors off, sound to the TV; *Desk*: the opposite. Pick one from the tray menu, or let a
+  click on the tray icon go to the next preset or switch between two.
+- **Turn any display on or off** from the tray menu or the Settings window. Each time TV Toggle
+  turns a display off, its resolution, refresh rate, HDR state and position are saved, and they
+  are restored when it is turned back on.
 - **Change the resolution, refresh rate, scale and HDR** of any display from the Settings window.
   A new resolution or refresh rate goes back by itself after 15 seconds unless you keep it.
 - **Keep the TV's audio output active.** While the TV is the default playback device, TV Toggle
@@ -35,37 +35,42 @@ name, for example while `TvToggle.exe` is running.
 Run `TvToggle.exe`. It stays in the notification area and starts with Windows (this can be turned
 off in the menu or in Settings).
 
-- **Left-click** the tray icon: turn the 3rd display on or off. If only 3rd displays are on (after
-  a TV preset), it turns the main displays back on and the 3rd display off.
-- **Right-click**: menu with the toggle, *Displays* (turn any display on or off), the presets,
-  the TV audio status, *Keep TV audio active*, the *TV audio device*, *Settings...*,
-  *Start with Windows* and *Exit*.
+- **Left-click** the tray icon: opens Settings. This can be changed in *Settings > General* to:
+  show the menu; turn a chosen display on or off (if it is the only display that is on, the
+  others are turned on instead); apply the next preset (in the order of the Presets tab); or
+  switch between two chosen presets. The preset in use is recognized by which displays are on,
+  the main display and the playback device.
+- **Right-click**: menu with turning the chosen display on or off, *Displays* (turn any display
+  on or off), the presets (the one in use is ticked), the TV audio status, *Keep TV audio
+  active*, the *TV audio device*, *Settings...*, *Start with Windows* and *Exit*.
 - **Settings** window:
-  - *Presets*: create, copy, rename, reorder and delete presets. For each display choose *Turn on*,
-    *Turn off* or *Don't change*, tick the main display, choose its resolution, refresh rate,
-    scale and HDR (each can be *Don't change*), and choose the playback and recording device.
-    *Use current setup* fills a preset from the current state; *Apply now* applies it. The first
-    time, a *Desk* and a *TV* preset are made from the main displays in `settings.ini`. The
-    choices of a display that is off are the ones remembered from the last time it was on.
-  - *Displays*: choose which displays are main displays (the toggle leaves them on); every other
-    display is a 3rd display. Turn the selected display on or off, and change its resolution,
-    refresh rate, scale and HDR. Shows current and saved settings of each display.
+  - *Presets*: create, copy, rename, reorder and delete presets. *New from current setup* makes a
+    preset of what is set now. For each display choose *Turn on*, *Turn off* or *Don't change*,
+    tick the main display, choose its resolution, refresh rate, scale and HDR (each can be
+    *Don't change*), and choose the playback and recording device. *Use current setup* fills the
+    selected preset from the current state; *Apply now* applies it. The first time, a *Desk* and
+    a *TV* preset are made from the desk displays in `settings.ini`. The choices of a display that
+    is off are the ones remembered from the last time it was on.
+  - *Displays*: turn the selected display on or off, and change its resolution, refresh rate,
+    scale and HDR. Shows current and saved settings of each display.
   - *TV Audio*: turn the keep-alive on or off, choose the playback device, keep it active only
     while it is the default device or whenever it is connected, and choose the signal (a faint
     -96 dB signal, needed for Dolby Atmos, or digital silence). Shows the live status and the log.
-  - *General*: start with Windows, and where the settings are stored.
+  - *General*: what a click on the tray icon does, start with Windows, and where the settings are
+    stored.
 
 Command line (do it once and exit):
 
 ```text
-TvToggle.exe toggle | on | off      the 3rd display
-TvToggle.exe on <ID> | off <ID>     one display (IDs are listed by "status")
+TvToggle.exe toggle | on | off [<ID>]   a display (without ID: the one chosen for the click;
+                                        IDs are listed by "status")
 TvToggle.exe set <ID> [3840x2160] [120Hz] [150%] [hdr=on|off]
-                                    change the resolution, refresh rate, scale or HDR of a display
-TvToggle.exe modes [<ID>]           list the resolutions, refresh rates and scales
-TvToggle.exe preset "<NAME>"        apply a preset
-TvToggle.exe presets                list the presets
-TvToggle.exe status | save
+                                        change the resolution, refresh rate, scale or HDR of a display
+TvToggle.exe modes [<ID>]               list the resolutions, refresh rates and scales
+TvToggle.exe preset "<NAME>"            apply a preset
+TvToggle.exe next                       apply the next preset, as a click would
+TvToggle.exe presets                    list the presets
+TvToggle.exe status | save              list the displays | save the settings of those that are on
 ```
 
 Add `--dry-run` to have Windows only validate a display change (scale, HDR and audio devices are
@@ -75,7 +80,7 @@ only checked).
 
 | File | What it is |
 | --- | --- |
-| `settings.ini` | Main displays (`main=`) and TV audio settings (`keepAudio`, `audioDevice`, `audioSignal`, `audioWhen`) |
+| `settings.ini` | Click action (`click`, `toggleDisplay`, `clickPresetA`, `clickPresetB`), the preset in use (`lastPreset`), TV audio settings (`keepAudio`, `audioDevice`, `audioSignal`, `audioWhen`) and the desk displays used for the first presets (`main`) |
 | `presets.ini` | Presets (`on`, `off`, `primary`, `audioOut`, `audioIn`, and `res.<ID>`, `hz.<ID>`, `scale.<ID>`, `hdr.<ID>` for each `[name]`) |
 | `state\<ID>.txt` | Saved settings of each display, written when TV Toggle turns it off |
 | `state\<ID>.modes` | Resolutions, refresh rates and scales of each display, remembered for presets |
@@ -85,8 +90,8 @@ only checked).
 
 | File | Contents |
 | --- | --- |
-| `TvToggle.cs` | Display switching, tray icon, Settings window |
-| `Presets.cs` | Presets: storage and applying |
+| `TvToggle.cs` | Turning displays on and off, tray icon, Settings window |
+| `Presets.cs` | Presets: storage, applying, which one is in use |
 | `DisplaySettings.cs` | Resolution, refresh rate, scale and HDR of each display |
 | `AudioDevices.cs` | Lists audio devices and sets the Windows default device |
 | `AudioKeepAlive.cs` | TV audio keep-alive (Windows Core Audio / WASAPI) |

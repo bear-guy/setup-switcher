@@ -216,6 +216,64 @@ namespace TvToggle
             return p;
         }
 
+        // ---- which preset is in use, which comes next ----
+
+        // The preset that matches the current state: the last applied one if it still matches,
+        // otherwise the first one that matches. null if none does. A preset matches if its displays
+        // are on / off as it says, its main display is the main display and its playback device is
+        // the default one.
+        public static Preset Current(List<Preset> list, string last)
+        {
+            if (list.Count == 0) return null;
+            List<DisplayInfo> displays = Displays.Enumerate();
+            string primary = Displays.PrimaryKey();
+            string output = null;
+            try { output = AudioDevices.DefaultName(AudioDevices.Output); } catch { }
+            Preset lastPreset = list.Find(x => string.Equals(x.Name, last, StringComparison.OrdinalIgnoreCase));
+            if (lastPreset != null && Matches(lastPreset, displays, primary, output)) return lastPreset;
+            return list.Find(x => Matches(x, displays, primary, output));
+        }
+
+        static bool Matches(Preset p, List<DisplayInfo> displays, string primary, string output)
+        {
+            if (p.On.Count == 0 && p.Off.Count == 0 && p.Primary.Length == 0 && p.AudioOut.Length == 0) return false;
+            foreach (string key in p.On)
+            {
+                DisplayInfo d = displays.Find(x => string.Equals(x.Key, key, StringComparison.OrdinalIgnoreCase));
+                if (d == null || !d.Active) return false;
+            }
+            foreach (string key in p.Off)
+            {
+                DisplayInfo d = displays.Find(x => string.Equals(x.Key, key, StringComparison.OrdinalIgnoreCase));
+                if (d != null && d.Active) return false;
+            }
+            if (p.Primary.Length > 0 && !string.Equals(p.Primary, primary, StringComparison.OrdinalIgnoreCase)) return false;
+            if (p.AudioOut.Length > 0 && output != null && !string.Equals(p.AudioOut, output, StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+
+        // The preset a click applies. two = switch between presetA and presetB (if they are not set or
+        // no longer exist: the first two presets), otherwise the next preset in the list. null if
+        // there are not enough presets.
+        public static Preset Next(List<Preset> list, bool two, string presetA, string presetB, string last)
+        {
+            if (two)
+            {
+                Preset a = list.Find(x => string.Equals(x.Name, presetA, StringComparison.OrdinalIgnoreCase));
+                Preset b = list.Find(x => string.Equals(x.Name, presetB, StringComparison.OrdinalIgnoreCase));
+                if (a == null) a = list.Find(x => x != b);
+                if (b == null) b = list.Find(x => x != a);
+                if (a == null || b == null) return null;
+                Preset now = Current(new List<Preset> { a, b }, last);
+                return now == a ? b : a;
+            }
+            if (list.Count == 0) return null;
+            Preset cur = Current(list, last);
+            int i = cur != null ? list.IndexOf(cur)
+                : list.FindIndex(x => string.Equals(x.Name, last, StringComparison.OrdinalIgnoreCase));
+            return list[(i + 1) % list.Count];
+        }
+
         // ---- applying ----
 
         // Turn displays on and off. Returns true if a display was turned on (its HDMI audio device
@@ -305,8 +363,8 @@ namespace TvToggle
 
         // ---- first run ----
 
-        // Two presets made from settings.ini: "Desk" (main displays only) and "TV" (3rd displays
-        // only, the TV is the main display and plays the sound).
+        // Two presets made from settings.ini: "Desk" (the desk displays only) and "TV" (the other
+        // displays only; the TV is the main display and plays the sound).
         static List<Preset> Starter()
         {
             var list = new List<Preset>();
