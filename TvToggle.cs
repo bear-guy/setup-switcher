@@ -6,15 +6,19 @@
 //
 // Build:  build.ps1   (uses the csc.exe that ships with the .NET Framework; nothing to install)
 // Usage:  TvToggle.exe                 stay in the notification area (left-click = toggle, right-click = menu)
-//         TvToggle.exe toggle|on|off   switch once and exit
+//         TvToggle.exe toggle|on|off   switch the 3rd display once and exit
+//         TvToggle.exe on|off <ID>     turn one display on or off (IDs are shown by "status")
+//         TvToggle.exe preset <NAME>   apply a preset (displays, main display, audio devices)
+//         TvToggle.exe presets         list the presets
 //         TvToggle.exe status          list displays and saved settings
 //         TvToggle.exe save            save the current settings of the 3rd display(s)
-//         add --dry-run to have Windows validate a change without applying it
+//         add --dry-run to have Windows validate a display change without applying it
 //
 // Files next to the exe:
 //   settings.ini     which displays are "main" (always on); every other display is a 3rd display;
 //                    TV audio keep-alive settings (keepAudio, audioDevice, audioSignal)
-//   state\<ID>.txt   settings of each 3rd display, saved when TV Toggle turns it off
+//   presets.ini      presets: displays to turn on/off, main display, default audio devices
+//   state\<ID>.txt   settings of each display, saved when TV Toggle turns it off
 //   audio-keepalive.log   what the TV audio keep-alive did
 
 using System;
@@ -223,12 +227,16 @@ namespace TvToggle
         {
             Out.Init();
             string cmd = "tray";
+            bool haveCmd = false;
+            var rest = new List<string>();
             foreach (string a in args)
             {
                 string s = a.TrimStart('-', '/').ToLowerInvariant();
                 if (s == "dry-run" || s == "dryrun" || s == "validate") Displays.DryRun = true;
-                else cmd = s;
+                else if (!haveCmd) { cmd = s; haveCmd = true; }
+                else rest.Add(a);
             }
+            string arg = string.Join(" ", rest.ToArray()).Trim();
 
             try
             {
@@ -236,13 +244,33 @@ namespace TvToggle
                 {
                     case "tray": return TrayApp.Run();
                     case "toggle": Displays.Toggle(); return 0;
-                    case "on": Displays.TurnOn(); return 0;
-                    case "off": Displays.TurnOff(); return 0;
+                    case "on":
+                        if (arg.Length > 0) Displays.TurnOnDisplay(arg); else Displays.TurnOn();
+                        return 0;
+                    case "off":
+                        if (arg.Length > 0) Displays.TurnOffDisplay(arg); else Displays.TurnOff();
+                        return 0;
+                    case "preset":
+                    {
+                        Preset p = Presets.Find(arg);
+                        if (p == null) throw new InvalidOperationException("There is no preset named \"" + arg + "\".");
+                        List<string> problems = Presets.Apply(p);
+                        if (problems.Count > 0) throw new InvalidOperationException(string.Join("\n", problems.ToArray()));
+                        Out.Log("Preset applied: " + p.Name);
+                        return 0;
+                    }
+                    case "presets":
+                    {
+                        var names = new List<string>();
+                        foreach (Preset p in Presets.Load()) names.Add(p.Name);
+                        Out.Show(names.Count > 0 ? string.Join("\n", names.ToArray()) : "No presets yet.");
+                        return 0;
+                    }
                     case "list":
                     case "status": Out.Show(Displays.Report()); return 0;
                     case "save": Out.Show(Displays.SaveActiveExtras()); return 0;
                     default:
-                        Out.Show("Usage: TvToggle.exe [tray|toggle|on|off|status|save] [--dry-run]");
+                        Out.Show("Usage: TvToggle.exe [tray | toggle | on [ID] | off [ID] | preset NAME | presets | status | save] [--dry-run]");
                         return 2;
                 }
             }
@@ -603,7 +631,16 @@ namespace TvToggle
 
             if (off.Count == 0) { Out.Log("The 3rd display is already off."); return; }
             if (keep.Count == 0)
-                throw new InvalidOperationException("That would turn off every display, so nothing was changed. Check which displays are main displays in Properties.");
+            {
+                // Only 3rd displays are on (e.g. after a TV preset turned the main displays off):
+                // turn the main displays back on as they are turned off.
+                var offKeys = new List<string>();
+                foreach (var p in off) offKeys.Add(HardwareKey(p));
+                string primary = null;
+                foreach (string k in settings.Main) { primary = k; break; }
+                SetDisplays(new List<string>(settings.Main), offKeys, primary);
+                return;
+            }
 
             // Save each display's current settings so they can be restored when it is turned back on.
             foreach (var p in off)
@@ -724,6 +761,199 @@ namespace TvToggle
             if (r3 == 0) { AfterOn(chosen, states); return; }
 
             throw new Win32Exception(r1, "Windows refused the display change (error " + r1 + " / " + r2 + " / " + r3 + ").");
+        }
+
+        // ---- Turning any display on or off (presets, single displays) ----
+
+        public static void TurnOnDisplay(string key) { SetDisplays(new[] { key }, null, null); }
+        public static void TurnOffDisplay(string key) { SetDisplays(null, new[] { key }, null); }
+
+        // Turns on the displays in turnOn and turns off the displays in turnOff (display IDs); every
+        // other display stays as it is. primary: the display that becomes the Windows main display
+        // (null = keep the current one if it stays on). Settings of displays that are turned off are
+        // saved and restored when they are turned on again, as with the 3rd display.
+        public static void SetDisplays(ICollection<string> turnOn, ICollection<string> turnOff, string primary)
+        {
+            Begin();
+            var on = new HashSet<string>(turnOn ?? new string[0], StringComparer.OrdinalIgnoreCase);
+            var off = new HashSet<string>(turnOff ?? new string[0], StringComparer.OrdinalIgnoreCase);
+            foreach (string k in on) off.Remove(k);
+            if (string.IsNullOrEmpty(primary)) primary = null;
+
+            Native.MODE_INFO[] modes;
+            Native.PATH_INFO[] active = Query(Native.QDC_ONLY_ACTIVE_PATHS, out modes);
+            var keep = new List<Native.PATH_INFO>();
+            var leaving = new List<Native.PATH_INFO>();
+            var activeKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var p in active)
+            {
+                string key = HardwareKey(p);
+                activeKeys.Add(key);
+                if (off.Contains(key)) leaving.Add(p); else keep.Add(p);
+            }
+
+            // Displays to turn on that are off now: pick a free video output (source) for each.
+            Native.MODE_INFO[] allModes;
+            Native.PATH_INFO[] all = Query(Native.QDC_ALL_PATHS, out allModes);
+            var chosen = new List<Native.PATH_INFO>();
+            var used = new List<Native.PATH_INFO>(keep);
+            var problems = new List<string>();
+            foreach (string key in on)
+            {
+                if (activeKeys.Contains(key)) continue;
+                bool connected = false, found = false;
+                foreach (var p in all)
+                {
+                    if (p.targetInfo.targetAvailable == 0 || !IsDisplay(p, key)) continue;
+                    connected = true;
+                    if (SourceInUse(used, p)) continue;
+                    var c = p;
+                    c.flags = Native.DISPLAYCONFIG_PATH_ACTIVE;
+                    c.sourceInfo.modeInfoIdx = Native.MODE_IDX_INVALID;
+                    c.targetInfo.modeInfoIdx = Native.MODE_IDX_INVALID;
+                    chosen.Add(c);
+                    used.Add(c);
+                    found = true;
+                    break;
+                }
+                if (!found) problems.Add(key + (connected ? " has no free output on the graphics card" : " is not connected"));
+            }
+
+            if (leaving.Count == 0 && chosen.Count == 0)
+            {
+                if (primary != null) MakePrimary(primary);
+                if (problems.Count > 0) throw new InvalidOperationException("Could not turn on: " + string.Join("; ", problems.ToArray()) + ".");
+                Out.Log("The displays are already set.");
+                return;
+            }
+            if (keep.Count == 0 && chosen.Count == 0)
+                throw new InvalidOperationException("That would turn off every display, so nothing was changed.");
+
+            // Save the settings of each display being turned off so they can be restored later.
+            foreach (var p in leaving)
+            {
+                DisplayState st = CaptureState(p, modes);
+                if (st == null) continue;
+                if (DryRun) Out.Log("[validate] would save " + st.Name + ": " + st.Summary());
+                else st.Save(StateFile(st.Key));
+            }
+
+            // New layout: remaining displays exactly as they are, new ones with their saved settings.
+            Native.MODE_INFO[] baseModes;
+            var paths = new List<Native.PATH_INFO>(Remap(keep, modes, out baseModes));
+            var modeList = new List<Native.MODE_INFO>(baseModes);
+            var states = new List<DisplayState>();
+            bool allSaved = true;
+            foreach (var c in chosen)
+            {
+                DisplayState st = DisplayState.Load(StateFile(HardwareKey(c)));
+                states.Add(st);
+                var p = c;
+                if (st != null) ApplyState(ref p, st, modeList); else allSaved = false;
+                paths.Add(p);
+            }
+            Native.PATH_INFO[] pathArr = paths.ToArray();
+            Native.MODE_INFO[] modeArr = modeList.ToArray();
+            MoveOrigin(pathArr, modeArr, primary);
+
+            int r0 = -1, r1 = -1, r2 = -1, r3 = -1;
+            if (allSaved)
+                r0 = Apply("set/exact", pathArr, modeArr,
+                    Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_SAVE_TO_DATABASE);
+            if (r0 != 0)
+                r1 = Apply("set/adjusted", pathArr, modeArr,
+                    Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_ALLOW_CHANGES | Native.SDC_SAVE_TO_DATABASE);
+            if (r0 != 0 && r1 != 0)
+            {
+                var topo = new List<Native.PATH_INFO>(keep);
+                topo.AddRange(chosen);
+                r2 = Apply("set/saved-layout", StripModes(topo), null,
+                    Native.SDC_TOPOLOGY_SUPPLIED | Native.SDC_ALLOW_PATH_ORDER_CHANGES);
+                if (r2 != 0)
+                    r3 = Apply("set/auto-modes", StripModes(topo), null,
+                        Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_ALLOW_CHANGES | Native.SDC_SAVE_TO_DATABASE);
+                if (r2 != 0 && r3 != 0)
+                    throw new Win32Exception(r1, "Windows refused the display change (error " + r1 + " / " + r2 + " / " + r3 + ").");
+            }
+
+            for (int i = 0; i < chosen.Count && !DryRun; i++)
+                if (states[i] != null && states[i].Hdr >= 0) RestoreHdr(HardwareKey(chosen[i]), states[i].Hdr, states[i].Name);
+            if (primary != null) MakePrimary(primary);
+            if (problems.Count > 0)
+                throw new InvalidOperationException("Done, but could not turn on: " + string.Join("; ", problems.ToArray()) + ".");
+            Out.Log((DryRun ? "[validate only] " : "") + "Displays changed.");
+        }
+
+        // Make this display the Windows main display, i.e. move it to desktop position (0,0).
+        public static void MakePrimary(string key)
+        {
+            if (DryRun) return;
+            Native.MODE_INFO[] modes;
+            Native.PATH_INFO[] active = Query(Native.QDC_ONLY_ACTIVE_PATHS, out modes);
+            Native.MODE_INFO[] m;
+            Native.PATH_INFO[] paths = Remap(new List<Native.PATH_INFO>(active), modes, out m);
+            bool found = false;
+            foreach (var p in paths)
+            {
+                if (!IsDisplay(p, key) || p.sourceInfo.modeInfoIdx >= m.Length) continue;
+                found = true;
+                if (m[p.sourceInfo.modeInfoIdx].srcX == 0 && m[p.sourceInfo.modeInfoIdx].srcY == 0) return; // already main
+            }
+            if (!found) return;
+            MoveOrigin(paths, m, key);
+            int r = Apply("primary/exact", paths, m, Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_SAVE_TO_DATABASE);
+            if (r != 0)
+                Apply("primary/adjusted", paths, m,
+                    Native.SDC_USE_SUPPLIED_DISPLAY_CONFIG | Native.SDC_ALLOW_CHANGES | Native.SDC_SAVE_TO_DATABASE);
+        }
+
+        // Windows makes the display at desktop position (0,0) the main display. Shift every display so
+        // that one is there: the given display if it is on, otherwise the current main display if it
+        // stays on, otherwise the first display.
+        static void MoveOrigin(Native.PATH_INFO[] paths, Native.MODE_INFO[] modes, string primary)
+        {
+            int pick = -1;
+            if (primary != null)
+                for (int i = 0; i < paths.Length && pick < 0; i++)
+                    if (IsDisplay(paths[i], primary) && paths[i].sourceInfo.modeInfoIdx < modes.Length) pick = i;
+            if (pick < 0)
+            {
+                foreach (var p in paths)
+                {
+                    uint si = p.sourceInfo.modeInfoIdx;
+                    if (si < modes.Length && modes[si].srcX == 0 && modes[si].srcY == 0) return; // main display stays
+                }
+                for (int i = 0; i < paths.Length && pick < 0; i++)
+                    if (paths[i].sourceInfo.modeInfoIdx < modes.Length) pick = i;
+            }
+            if (pick < 0) return;
+            uint s = paths[pick].sourceInfo.modeInfoIdx;
+            int dx = modes[s].srcX, dy = modes[s].srcY;
+            if (dx == 0 && dy == 0) return;
+            for (int i = 0; i < modes.Length; i++)
+            {
+                if (modes[i].infoType != Native.MODE_INFO_TYPE_SOURCE) continue;
+                modes[i].srcX -= dx;
+                modes[i].srcY -= dy;
+            }
+        }
+
+        static bool IsDisplay(Native.PATH_INFO p, string key)
+        {
+            return string.Equals(HardwareKey(p), key, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // ID of the current Windows main display, or null.
+        public static string PrimaryKey()
+        {
+            Begin();
+            Native.MODE_INFO[] modes;
+            foreach (var p in Query(Native.QDC_ONLY_ACTIVE_PATHS, out modes))
+            {
+                uint si = p.sourceInfo.modeInfoIdx;
+                if (si < modes.Length && modes[si].srcX == 0 && modes[si].srcY == 0) return HardwareKey(p);
+            }
+            return null;
         }
 
         static void ApplyState(ref Native.PATH_INFO p, DisplayState st, List<Native.MODE_INFO> modeList)
@@ -1112,6 +1342,10 @@ namespace TvToggle
         readonly ToolStripMenuItem audioStatusItem;
         readonly ToolStripMenuItem keepAudioItem;
         readonly ToolStripMenuItem audioDeviceItem;
+        readonly ToolStripMenuItem displaysItem;
+        readonly ToolStripMenuItem presetHeader;
+        readonly List<ToolStripItem> presetItems = new List<ToolStripItem>();
+        string lastPreset;
         readonly Icon iconOn, iconOff;
         readonly System.Threading.SynchronizationContext ui;
         readonly System.Windows.Forms.Timer debounce;
@@ -1148,7 +1382,15 @@ namespace TvToggle
             audioDeviceItem = new ToolStripMenuItem("TV audio device");
             audioDeviceItem.DropDownItems.Add("(loading)");
             audioDeviceItem.DropDownOpening += delegate { FillAudioDevices(); };
+            displaysItem = new ToolStripMenuItem("Displays");
+            displaysItem.DropDownItems.Add("(loading)");
+            displaysItem.DropDownOpening += delegate { FillDisplays(); };
+            presetHeader = new ToolStripMenuItem("Presets");
+            presetHeader.Enabled = false;
             menu.Items.Add(toggleItem);
+            menu.Items.Add(displaysItem);
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(presetHeader);      // the presets are inserted below it when the menu opens
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(audioStatusItem);
             menu.Items.Add(keepAudioItem);
@@ -1158,7 +1400,7 @@ namespace TvToggle
             menu.Items.Add(autoStartItem);
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add("Exit", null, delegate { ExitThread(); });
-            menu.Opening += delegate { UpdateState(); UpdateAudioItems(); };
+            menu.Opening += delegate { UpdateState(); UpdateAudioItems(); FillPresets(); };
             ui = System.Threading.SynchronizationContext.Current;
 
             icon = new NotifyIcon();
@@ -1181,6 +1423,128 @@ namespace TvToggle
             InitAutoStart();
             UpdateState();
             StartAudio();
+        }
+
+        // ---- Presets ----
+
+        void FillPresets()
+        {
+            ContextMenuStrip menu = icon.ContextMenuStrip;
+            foreach (ToolStripItem it in presetItems) menu.Items.Remove(it);
+            presetItems.Clear();
+
+            List<Preset> list;
+            try { list = Presets.Load(); }
+            catch (Exception ex)
+            {
+                list = new List<Preset>();
+                var err = new ToolStripMenuItem("Error: " + ex.Message);
+                err.Enabled = false;
+                presetItems.Add(err);
+            }
+            if (list.Count == 0 && presetItems.Count == 0)
+            {
+                var none = new ToolStripMenuItem("No presets yet - add them in Settings");
+                none.Enabled = false;
+                presetItems.Add(none);
+            }
+            foreach (Preset p in list)
+            {
+                Preset preset = p;
+                var item = new ToolStripMenuItem(p.Name.Replace("&", "&&"), null, delegate { ApplyPreset(preset); });
+                item.Checked = string.Equals(p.Name, lastPreset, StringComparison.OrdinalIgnoreCase);
+                item.Enabled = !busy;
+                presetItems.Add(item);
+            }
+
+            int at = menu.Items.IndexOf(presetHeader) + 1;
+            foreach (ToolStripItem it in presetItems) menu.Items.Insert(at++, it);
+        }
+
+        void ApplyPreset(Preset p)
+        {
+            if (busy) return;
+            busy = true;
+            var problems = new List<string>();
+            bool turnedOn = false;
+            try { turnedOn = Presets.ApplyDisplays(p); }
+            catch (Exception ex) { problems.Add(ex.Message); }
+            lastPreset = p.Name;
+            UpdateState();
+
+            // The audio devices may have to wait for the TV's HDMI audio to appear: do that in the background.
+            var t = new System.Threading.Thread(delegate ()
+            {
+                try { problems.AddRange(Presets.ApplyAudio(p, turnedOn)); }
+                catch (Exception ex) { problems.Add(ex.Message); }
+                ui.Post(delegate
+                {
+                    busy = false;
+                    if (problems.Count > 0)
+                        icon.ShowBalloonTip(6000, App.Name + " - " + p.Name, string.Join("\n", problems.ToArray()), ToolTipIcon.Warning);
+                    UpdateState();
+                }, null);
+            });
+            t.IsBackground = true;
+            t.SetApartmentState(System.Threading.ApartmentState.MTA);
+            t.Start();
+        }
+
+        // ---- Single displays ----
+
+        void FillDisplays()
+        {
+            displaysItem.DropDownItems.Clear();
+            List<DisplayInfo> list;
+            try { list = Displays.Enumerate(); }
+            catch (Exception ex)
+            {
+                var err = new ToolStripMenuItem("Error: " + ex.Message);
+                err.Enabled = false;
+                displaysItem.DropDownItems.Add(err);
+                return;
+            }
+
+            var counts = new Dictionary<string, int>();
+            foreach (DisplayInfo d in list)
+                if (d.Connected) counts[d.Name] = (counts.ContainsKey(d.Name) ? counts[d.Name] : 0) + 1;
+            foreach (DisplayInfo d in list)
+            {
+                if (!d.Connected) continue;
+                DisplayInfo display = d;
+                string label = d.Name + (counts[d.Name] > 1 ? " (" + d.Key + ")" : "") +
+                               (d.Active ? "  -  on, click to turn off" : "  -  off, click to turn on");
+                var item = new ToolStripMenuItem(label.Replace("&", "&&"), null, delegate { SwitchDisplay(display); });
+                item.Checked = d.Active;
+                item.Enabled = !busy;
+                displaysItem.DropDownItems.Add(item);
+            }
+            if (displaysItem.DropDownItems.Count == 0)
+            {
+                var none = new ToolStripMenuItem("No displays connected");
+                none.Enabled = false;
+                displaysItem.DropDownItems.Add(none);
+            }
+        }
+
+        void SwitchDisplay(DisplayInfo d)
+        {
+            if (busy) return;
+            busy = true;
+            try
+            {
+                if (d.Active) Displays.TurnOffDisplay(d.Key);
+                else Displays.TurnOnDisplay(d.Key);
+            }
+            catch (Exception ex)
+            {
+                icon.ShowBalloonTip(5000, App.Name, ex.Message, ToolTipIcon.Warning);
+            }
+            finally
+            {
+                busy = false;
+                UpdateState();
+            }
         }
 
         // ---- TV audio keep-alive ----
@@ -1287,7 +1651,7 @@ namespace TvToggle
         {
             if (props == null || props.IsDisposed)
             {
-                props = new PropertiesForm(() => IsAutoStart(), on => SetAutoStart(on));
+                props = new PropertiesForm(() => IsAutoStart(), on => SetAutoStart(on), p => ApplyPreset(p));
                 props.FormClosed += delegate { props = null; UpdateState(); };
                 props.Show();
             }
@@ -1320,7 +1684,8 @@ namespace TvToggle
                     {
                         icon.Icon = iconOn;
                         text = label + ": On" + (on.Current != null ? "\n" + on.Current.Short() : "") + "\nClick to turn off";
-                        toggleItem.Text = "Turn off " + label.Replace("&", "&&");
+                        bool mainOn = Displays.Enumerate().Exists(d => d.IsMain && d.Active);
+                        toggleItem.Text = (mainOn ? "Turn off " : "Main displays on, turn off ") + label.Replace("&", "&&");
                     }
                     else
                     {
@@ -1456,8 +1821,22 @@ namespace TvToggle
     {
         readonly ListView list;
         readonly TextBox details;
-        readonly Button forgetButton;
+        readonly Button forgetButton, turnOnButton, turnOffButton;
         bool loading;
+
+        // Presets tab
+        List<Preset> presets = new List<Preset>();
+        readonly ListBox presetList;
+        readonly Control presetEditor;
+        readonly TextBox presetName;
+        readonly DataGridView presetGrid;
+        readonly DataGridViewComboBoxColumn colAction;
+        readonly DataGridViewCheckBoxColumn colMain;
+        readonly ComboBox presetOut, presetIn;
+        readonly Action<Preset> applyPreset;
+        Preset shownPreset;   // the preset shown in the editor
+        bool presetLoading;
+        const string ActOn = "Turn on", ActOff = "Turn off", ActKeep = "Don't change";
 
         // TV Audio tab
         readonly CheckBox keepAudioCheck;
@@ -1482,10 +1861,11 @@ namespace TvToggle
             public override string ToString() { return Label; }
         }
 
-        public PropertiesForm(Func<bool> isAutoStart, Action<bool> setAutoStart)
+        public PropertiesForm(Func<bool> isAutoStart, Action<bool> setAutoStart, Action<Preset> applyPreset)
         {
             this.isAutoStart = isAutoStart;
             this.setAutoStart = setAutoStart;
+            this.applyPreset = applyPreset;
             Text = App.Name + " - Settings";
             Font = SystemFonts.MessageBoxFont;
             AutoScaleMode = AutoScaleMode.None;
@@ -1501,6 +1881,148 @@ namespace TvToggle
             var tabs = new TabControl();
             tabs.Dock = DockStyle.Fill;
             tabs.Padding = new Point(S(14), S(5));
+
+            // ================= Presets tab =================
+            var presetsPage = new TabPage("Presets");
+            presetsPage.Padding = new Padding(S(14));
+            presetsPage.UseVisualStyleBackColor = true;
+
+            presetList = new ListBox();
+            presetList.Dock = DockStyle.Fill;
+            presetList.IntegralHeight = false;
+            presetList.SelectedIndexChanged += delegate
+            {
+                if (presetLoading) return;
+                CommitName();   // keep a name that was typed but not confirmed yet
+                ShowPreset(SelectedPreset());
+            };
+
+            var listButtons = new FlowLayoutPanel();
+            listButtons.Dock = DockStyle.Fill;
+            listButtons.AutoSize = true;
+            listButtons.Margin = new Padding(0, S(6), 0, 0);
+            listButtons.Controls.Add(MakeButton("New", S, delegate { NewPreset(); }));
+            listButtons.Controls.Add(MakeButton("Copy", S, delegate { CopyPreset(); }));
+            listButtons.Controls.Add(MakeButton("Delete", S, delegate { DeletePreset(); }));
+            listButtons.Controls.Add(MakeButton("Up", S, delegate { MovePreset(-1); }));
+            listButtons.Controls.Add(MakeButton("Down", S, delegate { MovePreset(1); }));
+
+            var left = new TableLayoutPanel();
+            left.Dock = DockStyle.Fill;
+            left.ColumnCount = 1;
+            left.RowCount = 2;
+            left.Margin = new Padding(0, 0, S(12), 0);
+            left.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            left.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            left.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            left.Controls.Add(presetList, 0, 0);
+            left.Controls.Add(listButtons, 0, 1);
+
+            var presetIntro = new Label();
+            presetIntro.AutoSize = true;
+            presetIntro.Dock = DockStyle.Fill;
+            presetIntro.Margin = new Padding(0, 0, 0, S(8));
+            presetIntro.Text = "A preset turns displays on or off, picks the main display, and sets the default playback and " +
+                               "recording devices. Choose it from the tray menu, or run:  TvToggle.exe preset \"NAME\"";
+
+            var nameLabel = new Label();
+            nameLabel.Text = "Name:";
+            nameLabel.AutoSize = true;
+            nameLabel.Margin = new Padding(0, S(6), S(8), 0);
+            presetName = new TextBox();
+            presetName.Width = S(320);
+            presetName.Leave += delegate { CommitName(); };
+            presetName.KeyDown += (s, e) => { if (e.KeyCode == Keys.Enter) { CommitName(); e.SuppressKeyPress = true; } };
+            var nameRow = Row(S, nameLabel, presetName);
+
+            presetGrid = new DataGridView();
+            presetGrid.Dock = DockStyle.Fill;
+            presetGrid.AllowUserToAddRows = false;
+            presetGrid.AllowUserToDeleteRows = false;
+            presetGrid.AllowUserToResizeRows = false;
+            presetGrid.RowHeadersVisible = false;
+            presetGrid.SelectionMode = DataGridViewSelectionMode.CellSelect;
+            presetGrid.EditMode = DataGridViewEditMode.EditOnEnter;
+            presetGrid.BackgroundColor = SystemColors.Window;
+            presetGrid.BorderStyle = BorderStyle.FixedSingle;
+            presetGrid.AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill;
+            presetGrid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
+            presetGrid.RowTemplate.Height = S(26);
+            var colName = new DataGridViewTextBoxColumn();
+            colName.HeaderText = "Display";
+            colName.ReadOnly = true;
+            colName.FillWeight = 46;
+            var colNow = new DataGridViewTextBoxColumn();
+            colNow.HeaderText = "Now";
+            colNow.ReadOnly = true;
+            colNow.FillWeight = 16;
+            colAction = new DataGridViewComboBoxColumn();
+            colAction.HeaderText = "In this preset";
+            colAction.Items.AddRange(ActOn, ActOff, ActKeep);
+            colAction.FlatStyle = FlatStyle.Flat;
+            colAction.FillWeight = 22;
+            colMain = new DataGridViewCheckBoxColumn();
+            colMain.HeaderText = "Main display";
+            colMain.FillWeight = 16;
+            presetGrid.Columns.AddRange(colName, colNow, colAction, colMain);
+            presetGrid.CurrentCellDirtyStateChanged += delegate
+            {
+                if (presetGrid.IsCurrentCellDirty) presetGrid.CommitEdit(DataGridViewDataErrorContexts.Commit);
+            };
+            presetGrid.CellValueChanged += (s, e) => OnPresetCellChanged(e);
+            presetGrid.DataError += (s, e) => { e.ThrowException = false; };
+
+            var outLabel = new Label();
+            outLabel.Text = "Playback device:";
+            outLabel.AutoSize = true;
+            outLabel.Margin = new Padding(0, S(6), S(8), 0);
+            presetOut = new ComboBox();
+            presetOut.DropDownStyle = ComboBoxStyle.DropDownList;
+            presetOut.Width = S(420);
+            presetOut.SelectionChangeCommitted += delegate { OnPresetAudioChanged(); };
+            var inLabel = new Label();
+            inLabel.Text = "Recording device:";
+            inLabel.AutoSize = true;
+            inLabel.Margin = new Padding(0, S(6), S(8), 0);
+            presetIn = new ComboBox();
+            presetIn.DropDownStyle = ComboBoxStyle.DropDownList;
+            presetIn.Width = S(420);
+            presetIn.SelectionChangeCommitted += delegate { OnPresetAudioChanged(); };
+            outLabel.MinimumSize = inLabel.MinimumSize = new Size(S(120), 0);
+            var outRow = Row(S, outLabel, presetOut);
+            var inRow = Row(S, inLabel, presetIn);
+
+            var editorButtons = Row(S,
+                MakeButton("Use current setup", S, delegate { UseCurrentSetup(); }),
+                MakeButton("Apply now", S, delegate { CommitName(); if (shownPreset != null) applyPreset(shownPreset); }));
+            editorButtons.Margin = new Padding(0, S(6), 0, 0);
+
+            var editor = new TableLayoutPanel();
+            editor.Dock = DockStyle.Fill;
+            editor.ColumnCount = 1;
+            editor.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            Control[] editorRows = { nameRow, presetGrid, outRow, inRow, editorButtons };
+            editor.RowCount = editorRows.Length;
+            for (int i = 0; i < editorRows.Length; i++)
+            {
+                editor.RowStyles.Add(editorRows[i] == presetGrid ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
+                editor.Controls.Add(editorRows[i], 0, i);
+            }
+            presetEditor = editor;
+
+            var pl = new TableLayoutPanel();
+            pl.Dock = DockStyle.Fill;
+            pl.ColumnCount = 2;
+            pl.RowCount = 2;
+            pl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(230)));
+            pl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            pl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            pl.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            pl.Controls.Add(presetIntro, 0, 0);
+            pl.SetColumnSpan(presetIntro, 2);
+            pl.Controls.Add(left, 0, 1);
+            pl.Controls.Add(editor, 1, 1);
+            presetsPage.Controls.Add(pl);
 
             // ================= TV Audio tab =================
             var audioPage = new TabPage("TV Audio");
@@ -1661,9 +2183,10 @@ namespace TvToggle
             intro.AutoSize = true;
             intro.Dock = DockStyle.Fill;
             intro.Margin = new Padding(0, 0, 0, S(8));
-            intro.Text = "Checked displays are 3rd displays: TV Toggle turns them on and off, and restores their " +
-                         "resolution, refresh rate, HDR and position each time they come back on. " +
-                         "Unchecked displays are main displays and always stay on.";
+            intro.Text = "Checked displays are 3rd displays: the toggle (left-click on the tray icon) turns them on and off. " +
+                         "Unchecked displays are main displays, which the toggle leaves on. Any display can also be turned " +
+                         "off with the buttons below or a preset; its resolution, refresh rate, HDR and position come back " +
+                         "when it is turned on again.";
 
             list = new ListView();
             list.Dock = DockStyle.Fill;
@@ -1707,8 +2230,14 @@ namespace TvToggle
             refresh.AutoSize = true;
             refresh.Click += delegate { Reload(); };
 
+            turnOnButton = MakeButton("Turn on", S, delegate { SwitchSelected(true); });
+            turnOffButton = MakeButton("Turn off", S, delegate { SwitchSelected(false); });
+            turnOnButton.Enabled = turnOffButton.Enabled = false;
+
             buttons.Controls.Add(forgetButton);
             buttons.Controls.Add(refresh);
+            buttons.Controls.Add(turnOffButton);
+            buttons.Controls.Add(turnOnButton);
 
             layout.Controls.Add(intro, 0, 0);
             layout.Controls.Add(list, 0, 1);
@@ -1716,6 +2245,7 @@ namespace TvToggle
             layout.Controls.Add(buttons, 0, 3);
             displaysPage.Controls.Add(layout);
 
+            tabs.TabPages.Add(presetsPage);
             tabs.TabPages.Add(displaysPage);
             tabs.TabPages.Add(audioPage);
             tabs.TabPages.Add(generalPage);
@@ -1745,9 +2275,317 @@ namespace TvToggle
             outer.Controls.Add(bottom, 0, 1);
             Controls.Add(outer);
 
-            Load += delegate { Reload(); ReloadAudio(); ReloadGeneral(); statusTimer.Start(); };
+            Load += delegate { Reload(); ReloadPresets(null); ReloadAudio(); ReloadGeneral(); statusTimer.Start(); };
             Activated += delegate { ReloadGeneral(); };
             FormClosed += delegate { statusTimer.Stop(); statusTimer.Dispose(); };
+        }
+
+        static Button MakeButton(string text, Func<int, int> S, EventHandler click)
+        {
+            var b = new Button();
+            b.Text = text;
+            b.AutoSize = true;
+            b.Margin = new Padding(0, 0, S(6), S(4));
+            b.Click += click;
+            return b;
+        }
+
+        // A row of controls that keeps its natural height
+        static FlowLayoutPanel Row(Func<int, int> S, params Control[] controls)
+        {
+            var f = new FlowLayoutPanel();
+            f.AutoSize = true;
+            f.WrapContents = false;
+            f.Dock = DockStyle.Fill;
+            f.Margin = new Padding(0, 0, 0, S(8));
+            f.Controls.AddRange(controls);
+            return f;
+        }
+
+        // ---- Presets tab ----
+
+        Preset SelectedPreset()
+        {
+            return presetList.SelectedItem as Preset;
+        }
+
+        void ReloadPresets(string select)
+        {
+            shownPreset = null;
+            try { presets = Presets.Load(); }
+            catch (Exception ex)
+            {
+                presets = new List<Preset>();
+                MessageBox.Show(this, ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            presetLoading = true;
+            try
+            {
+                presetList.BeginUpdate();
+                presetList.Items.Clear();
+                foreach (Preset p in presets) presetList.Items.Add(p);
+                presetList.EndUpdate();
+                int index = 0;
+                if (select != null)
+                    index = Math.Max(0, presets.FindIndex(x => string.Equals(x.Name, select, StringComparison.OrdinalIgnoreCase)));
+                if (presetList.Items.Count > 0) presetList.SelectedIndex = Math.Min(index, presetList.Items.Count - 1);
+            }
+            finally
+            {
+                presetLoading = false;
+            }
+            ShowPreset(SelectedPreset());
+        }
+
+        void SavePresets()
+        {
+            try { Presets.Save(presets); }
+            catch (Exception ex) { MessageBox.Show(this, ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        }
+
+        void ShowPreset(Preset p)
+        {
+            shownPreset = p;
+            presetLoading = true;
+            try
+            {
+                presetEditor.Enabled = p != null;
+                presetName.Text = p != null ? p.Name : "";
+                presetGrid.Rows.Clear();
+                if (p != null)
+                {
+                    List<DisplayInfo> displays;
+                    try { displays = Displays.Enumerate(); }
+                    catch { displays = new List<DisplayInfo>(); }
+                    var shown = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (DisplayInfo d in displays)
+                    {
+                        if (!shown.Add(d.Key)) continue;
+                        AddPresetRow(p, d.Key, d.Name + "  (" + d.Key + ")", d.StatusText);
+                    }
+                    var extra = new List<string>(p.On);
+                    extra.AddRange(p.Off);
+                    foreach (string key in extra)
+                        if (shown.Add(key)) AddPresetRow(p, key, key, "Unknown");
+                }
+                FillAudioCombo(presetOut, AudioDevices.Output, p != null ? p.AudioOut : "");
+                FillAudioCombo(presetIn, AudioDevices.Input, p != null ? p.AudioIn : "");
+                presetGrid.CurrentCell = null;
+                presetGrid.ClearSelection();
+            }
+            finally
+            {
+                presetLoading = false;
+            }
+        }
+
+        void AddPresetRow(Preset p, string key, string name, string now)
+        {
+            string act = p.ActionFor(key);
+            int i = presetGrid.Rows.Add(name, now, act == "on" ? ActOn : act == "off" ? ActOff : ActKeep,
+                string.Equals(p.Primary, key, StringComparison.OrdinalIgnoreCase));
+            presetGrid.Rows[i].Tag = key;
+        }
+
+        void FillAudioCombo(ComboBox combo, int flow, string selected)
+        {
+            combo.Items.Clear();
+            var keep = new DeviceItem();
+            keep.Name = "";
+            keep.Label = "(Don't change)";
+            combo.Items.Add(keep);
+            combo.SelectedItem = keep;
+
+            List<string> names;
+            string current;
+            try { names = AudioDevices.List(flow, out current); }
+            catch { names = new List<string>(); }
+            var connected = new HashSet<string>(names, StringComparer.OrdinalIgnoreCase);
+            if (selected.Length > 0 && !connected.Contains(selected)) names.Add(selected);
+            foreach (string n in names)
+            {
+                var item = new DeviceItem();
+                item.Name = n;
+                item.Label = connected.Contains(n) ? n : n + "   (not connected)";
+                combo.Items.Add(item);
+                if (string.Equals(n, selected, StringComparison.OrdinalIgnoreCase)) combo.SelectedItem = item;
+            }
+        }
+
+        void OnPresetCellChanged(DataGridViewCellEventArgs e)
+        {
+            if (presetLoading || e.RowIndex < 0) return;
+            Preset p = shownPreset;
+            if (p == null) return;
+            DataGridViewRow row = presetGrid.Rows[e.RowIndex];
+            string key = row.Tag as string;
+            if (key == null) return;
+
+            if (e.ColumnIndex == colAction.Index)
+            {
+                string v = row.Cells[colAction.Index].Value as string;
+                p.SetAction(key, v == ActOn ? "on" : v == ActOff ? "off" : "");
+            }
+            else if (e.ColumnIndex == colMain.Index)
+            {
+                bool main = row.Cells[colMain.Index].Value is bool && (bool)row.Cells[colMain.Index].Value;
+                if (main)
+                {
+                    p.SetAction(key, "on");   // the main display has to be on
+                    p.Primary = key;
+                }
+                else if (string.Equals(p.Primary, key, StringComparison.OrdinalIgnoreCase))
+                {
+                    p.Primary = "";
+                }
+            }
+            else return;
+
+            SavePresets();
+            // redraw after the grid has finished handling this edit
+            BeginInvoke((MethodInvoker)delegate { if (p == shownPreset) ShowPreset(p); });
+        }
+
+        void OnPresetAudioChanged()
+        {
+            if (presetLoading) return;
+            Preset p = shownPreset;
+            if (p == null) return;
+            var o = presetOut.SelectedItem as DeviceItem;
+            var i = presetIn.SelectedItem as DeviceItem;
+            p.AudioOut = o != null ? o.Name : "";
+            p.AudioIn = i != null ? i.Name : "";
+            SavePresets();
+        }
+
+        // Save the name typed in the editor (when leaving the box, pressing Enter, or before another
+        // preset is shown).
+        void CommitName()
+        {
+            Preset p = shownPreset;
+            if (p == null || presetLoading) return;
+            string name = Presets.CleanName(presetName.Text);
+            if (name == p.Name) return;
+            if (presets.Exists(x => x != p && string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)))
+            {
+                MessageBox.Show(this, "There is already a preset named \"" + name + "\".", App.Name, MessageBoxButtons.OK, MessageBoxIcon.Information);
+                presetName.Text = p.Name;
+                return;
+            }
+            p.Name = name;
+            SavePresets();
+            int index = presets.IndexOf(p);
+            if (index >= 0 && index < presetList.Items.Count)
+            {
+                presetLoading = true;
+                try { presetList.Items[index] = p; }   // refresh the shown name
+                finally { presetLoading = false; }
+            }
+        }
+
+        string UniqueName(string baseName)
+        {
+            string name = baseName;
+            for (int n = 2; presets.Exists(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)); n++)
+                name = baseName + " " + n;
+            return name;
+        }
+
+        void NewPreset()
+        {
+            CommitName();
+            Preset p;
+            try { p = Presets.FromCurrent(UniqueName("New preset")); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            presets.Add(p);
+            SavePresets();
+            ReloadPresets(p.Name);
+            presetName.Focus();
+            presetName.SelectAll();
+        }
+
+        void CopyPreset()
+        {
+            CommitName();
+            Preset p = SelectedPreset();
+            if (p == null) return;
+            Preset c = p.Clone(UniqueName(p.Name + " copy"));
+            presets.Insert(presets.IndexOf(p) + 1, c);
+            SavePresets();
+            ReloadPresets(c.Name);
+        }
+
+        void DeletePreset()
+        {
+            Preset p = SelectedPreset();
+            if (p == null) return;
+            if (MessageBox.Show(this, "Delete the preset \"" + p.Name + "\"?", App.Name,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+            int index = presets.IndexOf(p);
+            presets.Remove(p);
+            SavePresets();
+            ReloadPresets(presets.Count > 0 ? presets[Math.Min(index, presets.Count - 1)].Name : null);
+        }
+
+        void MovePreset(int delta)
+        {
+            Preset p = SelectedPreset();
+            if (p == null) return;
+            int index = presets.IndexOf(p), to = index + delta;
+            if (to < 0 || to >= presets.Count) return;
+            presets.RemoveAt(index);
+            presets.Insert(to, p);
+            SavePresets();
+            ReloadPresets(p.Name);
+        }
+
+        void UseCurrentSetup()
+        {
+            CommitName();
+            Preset p = shownPreset;
+            if (p == null) return;
+            Preset now;
+            try { now = Presets.FromCurrent(p.Name); }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+            p.On.Clear(); p.On.AddRange(now.On);
+            p.Off.Clear(); p.Off.AddRange(now.Off);
+            p.Primary = now.Primary;
+            p.AudioOut = now.AudioOut;
+            p.AudioIn = now.AudioIn;
+            SavePresets();
+            ShowPreset(p);
+        }
+
+        // ---- Displays tab: turn the selected display on or off ----
+
+        void SwitchSelected(bool on)
+        {
+            if (list.SelectedItems.Count == 0) return;
+            var d = list.SelectedItems[0].Tag as DisplayInfo;
+            if (d == null) return;
+            Cursor = Cursors.WaitCursor;
+            try
+            {
+                if (on) Displays.TurnOnDisplay(d.Key);
+                else Displays.TurnOffDisplay(d.Key);
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+            finally
+            {
+                Cursor = Cursors.Default;
+            }
+            Reload();
         }
 
         static GroupBox MakeGroup(string title, Func<int, int> S, params RadioButton[] options)
@@ -1963,9 +2801,12 @@ namespace TvToggle
         void ShowDetails()
         {
             forgetButton.Enabled = false;
+            turnOnButton.Enabled = turnOffButton.Enabled = false;
             if (list.SelectedItems.Count == 0) { details.Text = "Select a display to see its details."; return; }
             var d = list.SelectedItems[0].Tag as DisplayInfo;
             if (d == null) return;
+            turnOnButton.Enabled = d.Connected && !d.Active;
+            turnOffButton.Enabled = d.Active;
 
             var sb = new StringBuilder();
             sb.AppendLine(d.Name + "   (ID " + d.Key + ")");

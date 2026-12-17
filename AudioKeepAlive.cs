@@ -183,43 +183,7 @@ namespace TvToggle
         // Names of the playback devices that are connected now, and of the current default one.
         public static List<string> ActiveDevices(out string defaultName)
         {
-            var names = new List<string>();
-            defaultName = null;
-            var en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
-            try
-            {
-                IMMDeviceCollection col;
-                en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, out col);
-                try
-                {
-                    uint n;
-                    col.GetCount(out n);
-                    for (uint i = 0; i < n; i++)
-                    {
-                        IMMDevice d;
-                        col.Item(i, out d);
-                        try
-                        {
-                            string name = FriendlyName(d);
-                            if (!string.IsNullOrEmpty(name)) names.Add(name);
-                        }
-                        finally { Marshal.ReleaseComObject(d); }
-                    }
-                }
-                finally { Marshal.ReleaseComObject(col); }
-
-                try
-                {
-                    IMMDevice def;
-                    en.GetDefaultAudioEndpoint(eRender, eConsole, out def);
-                    try { defaultName = FriendlyName(def); }
-                    finally { Marshal.ReleaseComObject(def); }
-                }
-                catch (COMException) { }
-            }
-            finally { Marshal.ReleaseComObject(en); }
-            names.Sort(StringComparer.CurrentCultureIgnoreCase);
-            return names;
+            return AudioDevices.List(AudioDevices.Output, out defaultName);
         }
 
         // ---- audio thread ----
@@ -433,7 +397,7 @@ namespace TvToggle
             activeId = null;
         }
 
-        static string FriendlyName(IMMDevice dev)
+        internal static string FriendlyName(IMMDevice dev)
         {
             IPropertyStore store;
             dev.OpenPropertyStore(0 /* STGM_READ */, out store);

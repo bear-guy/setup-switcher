@@ -7,8 +7,9 @@ $csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $ico = Join-Path $PSScriptRoot 'tv.ico'
 if (-not (Test-Path $ico)) { & (Join-Path $PSScriptRoot 'make-icon.ps1') -Path $ico }
 
+# このフォルダの .cs ファイルをすべてまとめてビルド
+$sources = (Get-ChildItem -Path $PSScriptRoot -Filter '*.cs' | Sort-Object Name).FullName
 & $csc /nologo /codepage:65001 /target:winexe /optimize+ "/win32icon:$ico" `
-    "/out:$Out" /r:System.Windows.Forms.dll /r:System.Drawing.dll `
-    (Join-Path $PSScriptRoot 'TvToggle.cs') (Join-Path $PSScriptRoot 'AudioKeepAlive.cs')
+    "/out:$Out" /r:System.Windows.Forms.dll /r:System.Drawing.dll $sources
 if ($LASTEXITCODE -ne 0) { throw "ビルドに失敗しました" }
 "Built: $Out"

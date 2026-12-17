@@ -3,6 +3,7 @@
 
 # Per-PC settings and state, created by TV Toggle at run time
 settings.ini
+presets.ini
 state/
 tv-state.txt
 autostart-off
