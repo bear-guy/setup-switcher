@@ -1,6 +1,6 @@
-// DisplaySettings.cs - part of TV Toggle.
+// DisplaySettings.cs - part of Setup Switcher.
 // Resolution, refresh rate, scale and HDR of each display: what can be chosen, what is set now,
-// and changing it. Used by the Displays tab, presets and "TvToggle.exe set".
+// and changing it. Used by the Displays tab, presets and "SetupSwitcher.exe set".
 //
 // Resolution and refresh rate are changed with ChangeDisplaySettingsEx and chosen from the modes
 // Windows lists for the display (EnumDisplaySettings), the same list as in Windows Settings.
@@ -15,7 +15,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace TvToggle
+namespace SetupSwitcher
 {
     static class ModeNative
     {
@@ -133,7 +133,7 @@ namespace TvToggle
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             var sb = new StringBuilder();
-            sb.AppendLine("# Display modes of " + name + ", saved by TV Toggle (used by presets while it is off).");
+            sb.AppendLine("# Display modes of " + name + ", saved by Setup Switcher (used by presets while it is off).");
             var modes = new List<string>();
             foreach (string res in Resolutions)
             {
@@ -524,7 +524,7 @@ namespace TvToggle
             return Native.DisplayConfigGetDeviceInfo(ref i1) == 0 && (i1.value & 1) != 0;
         }
 
-        // Text for "TvToggle.exe modes"
+        // Text for "SetupSwitcher.exe modes"
         public static string ModesReport(string key)
         {
             DisplayOptions o = GetOptions(key);

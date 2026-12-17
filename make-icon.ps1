@@ -1,4 +1,4 @@
-﻿# TvToggle 用のテレビ型アイコン (tv.ico) を作る
+﻿# Setup Switcher 用のテレビ型アイコン (tv.ico) を作る
 param([string]$Path = (Join-Path $PSScriptRoot 'tv.ico'))
 
 Add-Type -AssemblyName System.Drawing

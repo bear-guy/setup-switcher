@@ -1,4 +1,4 @@
-// WindowLayouts.cs - part of TV Toggle.
+// WindowLayouts.cs - part of Setup Switcher.
 // Remembers where the windows are for each display layout (the set of displays that are on) and
 // puts them back when that layout comes back, e.g. Discord on the right monitor at the desk.
 //
@@ -14,7 +14,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
 
-namespace TvToggle
+namespace SetupSwitcher
 {
     static class WinNative
     {
@@ -197,6 +197,101 @@ namespace TvToggle
             finally
             {
                 LeaveDpi(dpi);
+            }
+        }
+
+        // ---- after Windows starts ----
+
+        // The windows of the last session, to put back while Windows starts and the programs open
+        // their windows. null if there is nothing to do: no saved positions for this layout, or a
+        // saved window is still open (Setup Switcher was only restarted, not Windows).
+        public static StartupRestore BeginStartup(string layout)
+        {
+            if (string.IsNullOrEmpty(layout)) return null;
+            List<SavedWindow> saved = Load(layout);
+            if (saved.Count == 0 || saved.Exists(StillOpen)) return null;
+            return new StartupRestore(layout, saved);
+        }
+
+        public class StartupRestore
+        {
+            public readonly string Layout;
+            readonly List<SavedWindow> saved;
+            // windows already put in place: the saved window used, when, and how many times
+            readonly Dictionary<IntPtr, Placed> placed = new Dictionary<IntPtr, Placed>();
+
+            class Placed
+            {
+                public SavedWindow Saved;
+                public DateTime At;
+                public int Times;
+            }
+
+            public StartupRestore(string layout, List<SavedWindow> saved)
+            {
+                Layout = layout;
+                this.saved = saved;
+            }
+
+            // Put the windows that appeared since the last call where they were in the last session.
+            // Each window is placed when it first appears and once more 4 seconds later (programs
+            // often move their window themselves while they start); after that it is left alone.
+            // Windows are matched by program and window class, a window with the same title first.
+            public int Step()
+            {
+                IntPtr dpi = EnterPerMonitorDpi();
+                try
+                {
+                    Dictionary<string, WinNative.MONITORINFOEX> monitors = Monitors();
+                    List<OpenWindow> open = OpenWindows();
+
+                    // a window that closed again (a splash screen, for example) frees its saved place
+                    foreach (IntPtr h in new List<IntPtr>(placed.Keys))
+                        if (!WinNative.IsWindow(h)) placed.Remove(h);
+                    var used = new HashSet<SavedWindow>();
+                    foreach (Placed p in placed.Values) used.Add(p.Saved);
+
+                    // new windows: first the ones with the same title as a saved window, then the rest
+                    var fresh = new Dictionary<IntPtr, SavedWindow>();
+                    for (int pass = 0; pass < 2; pass++)
+                    {
+                        foreach (OpenWindow w in open)
+                        {
+                            if (placed.ContainsKey(w.Handle) || fresh.ContainsKey(w.Handle)) continue;
+                            SavedWindow s = saved.Find(x => !used.Contains(x) && SameProgram(x, w) && (pass == 1 || x.Title == w.Title));
+                            if (s == null) continue;
+                            fresh[w.Handle] = s;
+                            used.Add(s);
+                        }
+                    }
+
+                    int moved = 0;
+                    for (int i = open.Count - 1; i >= 0; i--)   // bottom of the z-order first
+                    {
+                        OpenWindow w = open[i];
+                        Placed p;
+                        SavedWindow s;
+                        if (fresh.TryGetValue(w.Handle, out s))
+                        {
+                            p = new Placed();
+                            p.Saved = s;
+                            p.At = DateTime.Now;
+                            p.Times = 1;
+                            placed[w.Handle] = p;
+                            try { if (Put(w, s, monitors)) moved++; } catch { }
+                        }
+                        else if (placed.TryGetValue(w.Handle, out p) && p.Times < 2 && (DateTime.Now - p.At).TotalSeconds >= 4)
+                        {
+                            p.Times++;
+                            try { if (Put(w, p.Saved, monitors)) moved++; } catch { }
+                        }
+                    }
+                    return moved;
+                }
+                finally
+                {
+                    LeaveDpi(dpi);
+                }
             }
         }
 
@@ -425,7 +520,7 @@ namespace TvToggle
                    Math.Abs(a.Right - b.Right) <= 2 && Math.Abs(a.Bottom - b.Bottom) <= 2;
         }
 
-        // Real pixels on every display, whatever their scale (TV Toggle itself is only "system DPI aware")
+        // Real pixels on every display, whatever their scale (Setup Switcher itself is only "system DPI aware")
         static IntPtr EnterPerMonitorDpi()
         {
             try { return WinNative.SetThreadDpiAwarenessContext(new IntPtr(-4)); }   // PER_MONITOR_AWARE_V2
@@ -477,7 +572,7 @@ namespace TvToggle
         static void Write(string layout, List<SavedWindow> entries)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("# Window positions for the displays " + layout + ", saved by TV Toggle.");
+            sb.AppendLine("# Window positions for the displays " + layout + ", saved by Setup Switcher.");
             sb.AppendLine("# handle, program, window class, state, display, left, top, right, bottom (relative to the display's work area), title");
             foreach (SavedWindow s in entries)
             {

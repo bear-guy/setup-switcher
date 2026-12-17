@@ -1,4 +1,4 @@
-// AudioDevices.cs - part of TV Toggle.
+// AudioDevices.cs - part of Setup Switcher.
 // Lists playback and recording devices and changes the Windows default device (used by presets).
 //
 // Changing the default device uses IPolicyConfig, the interface the Windows Sound control panel
@@ -9,7 +9,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-namespace TvToggle
+namespace SetupSwitcher
 {
     [ComImport, Guid("870AF99C-171D-4F9E-AF0D-E63DF40C2BC9")]
     class PolicyConfigClient { }

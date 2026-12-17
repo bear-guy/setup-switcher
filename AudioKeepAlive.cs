@@ -1,4 +1,4 @@
-// AudioKeepAlive.cs - part of TV Toggle (merged from the former TvAudioKeepAlive app).
+// AudioKeepAlive.cs - part of Setup Switcher (merged from the former TvAudioKeepAlive app).
 //
 // While the TV is the default playback device, plays an inaudible stream to it so its HDMI audio
 // output never goes idle. Without this, Windows stops the HDMI audio when nothing is playing, and
@@ -14,7 +14,7 @@ using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
 
-namespace TvToggle
+namespace SetupSwitcher
 {
     // ------------------------------------------------------------------------------------------
     // Windows Core Audio (MMDevice / WASAPI) interop

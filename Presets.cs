@@ -1,4 +1,4 @@
-// Presets.cs - part of TV Toggle.
+// Presets.cs - part of Setup Switcher.
 // A preset says which displays to turn on and off, which display becomes the main display, and
 // which playback and recording devices become the Windows defaults. Stored in presets.ini.
 
@@ -7,7 +7,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Text;
 
-namespace TvToggle
+namespace SetupSwitcher
 {
     // Resolution, refresh rate, scale and HDR a preset sets for one display ("" / 0 / -1 = don't change)
     class DisplaySetup
@@ -146,7 +146,7 @@ namespace TvToggle
         public static void Save(List<Preset> list)
         {
             var sb = new StringBuilder();
-            sb.AppendLine("# TV Toggle presets. Edit them in TV Toggle > Settings > Presets.");
+            sb.AppendLine("# Setup Switcher presets. Edit them in Setup Switcher > Settings > Presets.");
             sb.AppendLine("#   on / off   displays (IDs) to turn on / off; displays not listed stay as they are");
             sb.AppendLine("#   primary    display that becomes the Windows main display");
             sb.AppendLine("#   audioOut   default playback device;  audioIn  default recording device");

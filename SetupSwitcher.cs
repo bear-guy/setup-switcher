@@ -1,30 +1,31 @@
-// TV Toggle - turn displays on and off and switch between presets (displays, their resolution,
+// Setup Switcher - turn displays on and off and switch between presets (displays, their resolution,
 // refresh rate, scale and HDR, the main display and the default audio devices) from the
 // notification area. Each time a display is turned off, its resolution, refresh rate, HDR state
-// and position are saved, and they are restored when it is turned back on.
-// While the TV is the default playback device, TV Toggle also keeps its HDMI audio output active
+// and position are saved, and they are restored when it is turned back on. Windows are put back
+// where they were for each set of displays and after Windows starts (see WindowLayouts.cs).
+// While the TV is the default playback device, Setup Switcher also keeps its HDMI audio output active
 // (see AudioKeepAlive.cs), so Dolby Atmos / DTS:X do not cut off the start of sounds.
 //
 // Build:  build.ps1   (uses the csc.exe that ships with the .NET Framework; nothing to install)
-// Usage:  TvToggle.exe                 stay in the notification area (left-click: chosen in Settings,
+// Usage:  SetupSwitcher.exe                 stay in the notification area (left-click: chosen in Settings,
 //                                      right-click: menu)
-//         TvToggle.exe toggle|on|off [<ID>]   turn a display on/off (without ID: the one chosen for
+//         SetupSwitcher.exe toggle|on|off [<ID>]   turn a display on/off (without ID: the one chosen for
 //                                      the toggle in Settings; IDs are shown by "status")
-//         TvToggle.exe next            apply the next preset (as a left-click on the tray icon would)
-//         TvToggle.exe set <ID> [3840x2160] [120Hz] [150%] [hdr=on|off]
+//         SetupSwitcher.exe next            apply the next preset (as a left-click on the tray icon would)
+//         SetupSwitcher.exe set <ID> [3840x2160] [120Hz] [150%] [hdr=on|off]
 //                                      change the resolution, refresh rate, scale or HDR of a display
-//         TvToggle.exe modes [<ID>]    list the resolutions, refresh rates and scales of the displays
-//         TvToggle.exe preset <NAME>   apply a preset (displays, main display, audio devices)
-//         TvToggle.exe presets         list the presets
-//         TvToggle.exe status          list displays and saved settings
-//         TvToggle.exe save            save the current settings of the displays that are on
+//         SetupSwitcher.exe modes [<ID>]    list the resolutions, refresh rates and scales of the displays
+//         SetupSwitcher.exe preset <NAME>   apply a preset (displays, main display, audio devices)
+//         SetupSwitcher.exe presets         list the presets
+//         SetupSwitcher.exe status          list displays and saved settings
+//         SetupSwitcher.exe save            save the current settings of the displays that are on
 //         add --dry-run to have Windows validate a display change without applying it
 //
 // Files next to the exe:
 //   settings.ini     what a left-click does, the display to toggle, TV audio keep-alive settings,
 //                    and the desk displays used to make the first presets
 //   presets.ini      presets: displays to turn on/off, main display, default audio devices
-//   state\<ID>.txt   settings of each display, saved when TV Toggle turns it off
+//   state\<ID>.txt   settings of each display, saved when Setup Switcher turns it off
 //   state\<ID>.modes resolutions, refresh rates and scales of each display, remembered for presets
 //   audio-keepalive.log   what the TV audio keep-alive did
 
@@ -42,11 +43,11 @@ using System.Text;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-namespace TvToggle
+namespace SetupSwitcher
 {
     static class App
     {
-        public const string Name = "TV Toggle";
+        public const string Name = "Setup Switcher";
         public static string Dir { get { return AppDomain.CurrentDomain.BaseDirectory; } }
     }
 
@@ -303,7 +304,7 @@ namespace TvToggle
                     case "set":
                     {
                         // set <ID> [WIDTHxHEIGHT] [HZ hz] [SCALE%] [hdr=on|off]
-                        if (rest.Count == 0) throw new InvalidOperationException("Usage: TvToggle.exe set <ID> [3840x2160] [120Hz] [150%] [hdr=on|off]");
+                        if (rest.Count == 0) throw new InvalidOperationException("Usage: SetupSwitcher.exe set <ID> [3840x2160] [120Hz] [150%] [hdr=on|off]");
                         string key = rest[0], res = "";
                         int hz = 0, scale = 0, hdr = -1;
                         for (int i = 1; i < rest.Count; i++)
@@ -332,7 +333,7 @@ namespace TvToggle
                     case "status": Out.Show(Displays.Report()); return 0;
                     case "save": Out.Show(Displays.SaveActive()); return 0;
                     default:
-                        Out.Show("Usage: TvToggle.exe [tray | toggle [ID] | on [ID] | off [ID] | set ID [WxH] [HZhz] [SCALE%] [hdr=on|off] | " +
+                        Out.Show("Usage: SetupSwitcher.exe [tray | toggle [ID] | on [ID] | off [ID] | set ID [WxH] [HZhz] [SCALE%] [hdr=on|off] | " +
                                  "modes [ID] | preset NAME | next | presets | status | save] [--dry-run]");
                         return 2;
                 }
@@ -476,9 +477,9 @@ namespace TvToggle
             var ids = new List<string>(Main);
             ids.Sort(StringComparer.OrdinalIgnoreCase);
             var sb = new StringBuilder();
-            sb.AppendLine("# TV Toggle settings");
+            sb.AppendLine("# Setup Switcher settings");
             sb.AppendLine("# Desk displays: used to make the first presets (Desk and TV). The IDs are shown in");
-            sb.AppendLine("# TV Toggle > Settings > Displays.");
+            sb.AppendLine("# Setup Switcher > Settings > Displays.");
             sb.AppendLine("main=" + string.Join(",", ids.ToArray()));
             sb.AppendLine();
             sb.AppendLine("# Left-click on the tray icon: settings = open Settings, menu = show the menu,");
@@ -567,7 +568,7 @@ namespace TvToggle
         {
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             var sb = new StringBuilder();
-            sb.AppendLine("# Saved by TV Toggle when this display was turned off. Used to restore it.");
+            sb.AppendLine("# Saved by Setup Switcher when this display was turned off. Used to restore it.");
             sb.AppendLine("# " + Name + ": " + Summary());
             sb.AppendLine("key=" + Key);
             sb.AppendLine("name=" + Name);
@@ -1094,7 +1095,7 @@ namespace TvToggle
             return sb.ToString();
         }
 
-        // Save the current settings of every display that is on (they are restored when TV Toggle
+        // Save the current settings of every display that is on (they are restored when Setup Switcher
         // turns the display on again).
         public static string SaveActive()
         {
@@ -1290,7 +1291,8 @@ namespace TvToggle
     class TrayApp : ApplicationContext
     {
         const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-        const string RunName = "TvToggle";
+        const string RunName = "SetupSwitcher";
+        const string OldRunName = "TvToggle";   // the name of the "start with Windows" entry before the rename
 
         readonly NotifyIcon icon;
         readonly ToolStripMenuItem toggleItem;
@@ -1318,14 +1320,17 @@ namespace TvToggle
         readonly System.Windows.Forms.Timer windowTimer;
         string layoutKey;                  // the displays that are on, as last seen
         DateTime snapshotPausedUntil;      // no saving right after a change, before the windows are put back
+        WindowLayouts.StartupRestore startup;   // after Windows starts: putting the windows of the last session back
+        DateTime startupUntil;
+        System.Windows.Forms.Timer startupTimer;
 
         public static int Run()
         {
             bool created;
-            using (var mutex = new System.Threading.Mutex(true, @"Local\TvToggleTray", out created))
+            using (var mutex = new System.Threading.Mutex(true, @"Local\SetupSwitcherTray", out created))
             {
                 if (!created) return 0; // already running
-                try { File.Delete(Path.Combine(App.Dir, "TvToggle.old.exe")); } catch { } // left over from an update
+                try { File.Delete(Path.Combine(App.Dir, "SetupSwitcher.old.exe")); } catch { } // left over from an update
                 try { Native.SetProcessDPIAware(); } catch { }
                 Application.EnableVisualStyles();
                 Application.Run(new TrayApp());
@@ -1389,13 +1394,15 @@ namespace TvToggle
             SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
 
             // Keep the window positions of the current layout up to date, so they are known even
-            // when the displays are changed outside TV Toggle (TV Toggle also saves them right before
+            // when the displays are changed outside Setup Switcher (Setup Switcher also saves them right before
             // it changes the displays).
             layoutKey = CurrentLayout();
             windowTimer = new System.Windows.Forms.Timer();
             windowTimer.Interval = 30000;
             windowTimer.Tick += delegate { SaveWindows(); };
             windowTimer.Start();
+            SystemEvents.SessionEnding += OnSessionEnding;
+            StartStartupRestore();
 
             InitAutoStart();
             UpdateState();
@@ -1616,13 +1623,13 @@ namespace TvToggle
 
         void SaveWindows()
         {
-            if (busy || DateTime.Now < snapshotPausedUntil || !RememberWindows()) return;
+            if (busy || startup != null || DateTime.Now < snapshotPausedUntil || !RememberWindows()) return;
             string key = CurrentLayout();
             if (key == null || key != layoutKey) return;   // changed, and not handled yet
             try { WindowLayouts.Save(key); } catch { }
         }
 
-        // After the set of displays changed (by TV Toggle or otherwise): put the windows back where
+        // After the set of displays changed (by Setup Switcher or otherwise): put the windows back where
         // they were the last time these displays were on. Twice, because Windows and the programs
         // move windows around for a few seconds after a change.
         void CheckLayoutChange()
@@ -1632,8 +1639,75 @@ namespace TvToggle
             layoutKey = key;
             snapshotPausedUntil = DateTime.Now.AddSeconds(15);
             if (!RememberWindows()) return;
+            if (startup != null)
+            {
+                // still starting up (Windows may turn the displays on one by one): continue with the
+                // last session's windows of this layout
+                startup = WindowLayouts.BeginStartup(key);
+                startupUntil = DateTime.Now.AddMinutes(5);
+                if (startup == null) EndStartupRestore();
+                return;
+            }
             After(1500, delegate { RestoreWindows(key); });
             After(4500, delegate { RestoreWindows(key); });
+        }
+
+        // After Windows starts (or after signing in again), the programs open their windows where
+        // they like. For 5 minutes, put each window that appears back where it was in the last
+        // session. Not when only Setup Switcher was restarted.
+        void StartStartupRestore()
+        {
+            if (!RememberWindows() || !JustSignedIn()) return;
+            try { startup = WindowLayouts.BeginStartup(layoutKey); } catch { startup = null; }
+            if (startup == null) return;
+            startupUntil = DateTime.Now.AddMinutes(5);
+            startupTimer = new System.Windows.Forms.Timer();
+            startupTimer.Interval = 2000;
+            startupTimer.Tick += delegate
+            {
+                if (startup == null || DateTime.Now > startupUntil || CurrentLayout() != startup.Layout)
+                {
+                    EndStartupRestore();
+                    return;
+                }
+                try { startup.Step(); } catch { }
+            };
+            startupTimer.Start();
+            try { startup.Step(); } catch { }
+        }
+
+        void EndStartupRestore()
+        {
+            startup = null;
+            if (startupTimer != null) startupTimer.Stop();
+        }
+
+        // Windows started or the user signed in within the last 15 minutes: the shell (explorer)
+        // of this session is that new.
+        static bool JustSignedIn()
+        {
+            try
+            {
+                int session = Process.GetCurrentProcess().SessionId;
+                DateTime first = DateTime.MaxValue;
+                foreach (Process p in Process.GetProcessesByName("explorer"))
+                {
+                    try { if (p.SessionId == session && p.StartTime < first) first = p.StartTime; }
+                    catch { }
+                    finally { p.Dispose(); }
+                }
+                return first != DateTime.MaxValue && (DateTime.Now - first).TotalMinutes < 15;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        // Signing out or shutting down: save where the windows are now
+        void OnSessionEnding(object sender, SessionEndingEventArgs e)
+        {
+            if (ui != null) ui.Send(delegate { SaveWindows(); }, null);
         }
 
         void RestoreWindows(string key)
@@ -1850,8 +1924,23 @@ namespace TvToggle
 
         void InitAutoStart()
         {
+            // The app was called TV Toggle before: move its "start with Windows" entry to the new name.
+            bool wasOn = false;
+            try
+            {
+                using (var k = Registry.CurrentUser.OpenSubKey(RunKey, true))
+                {
+                    if (k != null && k.GetValue(OldRunName) != null)
+                    {
+                        k.DeleteValue(OldRunName, false);
+                        wasOn = true;
+                    }
+                }
+            }
+            catch { }
+
             // Registered automatically on first start; the autostart-off file remembers if the user turned it off.
-            if (IsAutoStart() || !File.Exists(OptOutPath())) SetAutoStart(true);
+            if (wasOn || IsAutoStart() || !File.Exists(OptOutPath())) SetAutoStart(true);
             else autoStartItem.Checked = false;
         }
 
@@ -1865,7 +1954,7 @@ namespace TvToggle
                     else k.DeleteValue(RunName, false);
                 }
                 if (on) { if (File.Exists(OptOutPath())) File.Delete(OptOutPath()); }
-                else File.WriteAllText(OptOutPath(), "TV Toggle does not start with Windows (delete this file to undo)\r\n");
+                else File.WriteAllText(OptOutPath(), "Setup Switcher does not start with Windows (delete this file to undo)\r\n");
             }
             catch (Exception ex)
             {
@@ -1877,8 +1966,10 @@ namespace TvToggle
         protected override void ExitThreadCore()
         {
             SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
+            SystemEvents.SessionEnding -= OnSessionEnding;
             debounce.Stop();
             windowTimer.Stop();
+            EndStartupRestore();
             AudioKeepAlive.Stop();
             if (props != null && !props.IsDisposed) props.Close();
             icon.Visible = false;
@@ -2158,7 +2249,7 @@ namespace TvToggle
             presetIntro.Margin = new Padding(0, 0, 0, S(8));
             presetIntro.Text = "A preset turns displays on or off, picks the main display, sets the resolution, refresh rate, " +
                                "scale and HDR of each display, and the default playback and recording devices. Choose it from " +
-                               "the tray menu, or run:  TvToggle.exe preset \"NAME\"";
+                               "the tray menu, or run:  SetupSwitcher.exe preset \"NAME\"";
 
             var nameLabel = new Label();
             nameLabel.Text = "Name:";
@@ -2277,7 +2368,7 @@ namespace TvToggle
             audioIntro.AutoSize = true;
             audioIntro.Dock = DockStyle.Fill;
             audioIntro.Margin = new Padding(0, 0, 0, S(10));
-            audioIntro.Text = "While the TV is the default playback device, TV Toggle plays an inaudible stream to it so its " +
+            audioIntro.Text = "While the TV is the default playback device, Setup Switcher plays an inaudible stream to it so its " +
                               "HDMI audio output never goes idle. This stops Dolby Atmos and DTS:X from cutting off the start " +
                               "of sounds, and the soundbar from showing its format banner again every time something plays.";
 
@@ -2405,7 +2496,7 @@ namespace TvToggle
             clickDisplay.SelectionChangeCommitted += delegate { SaveClick(); };
 
             autoStartCheck = new CheckBox();
-            autoStartCheck.Text = "Start TV Toggle with Windows";
+            autoStartCheck.Text = "Start Setup Switcher with Windows";
             autoStartCheck.AutoSize = true;
             autoStartCheck.Margin = new Padding(0, 0, 0, S(14));
             autoStartCheck.CheckedChanged += delegate { if (!generalLoading) this.setAutoStart(autoStartCheck.Checked); };
@@ -2508,7 +2599,7 @@ namespace TvToggle
             intro.AutoSize = true;
             intro.Dock = DockStyle.Fill;
             intro.Margin = new Padding(0, 0, 0, S(8));
-            intro.Text = "Turn any display on or off, and change its resolution, refresh rate, scale and HDR. When TV Toggle " +
+            intro.Text = "Turn any display on or off, and change its resolution, refresh rate, scale and HDR. When Setup Switcher " +
                          "turns a display off, its settings and position are saved and come back when it is turned on again.";
 
             list = new ListView();
@@ -2990,7 +3081,7 @@ namespace TvToggle
                 {
                     int w, h;
                     s.Resolution = !keep && Displays.ParseResolution(v, out w, out h) ? w + "x" + h : "";
-                    // a refresh rate the new resolution doesn't have: let TV Toggle pick one
+                    // a refresh rate the new resolution doesn't have: let Setup Switcher pick one
                     DisplayOptions o = null;
                     try { o = Displays.GetOptions(key); } catch { }
                     if (s.Hz > 0 && o != null && !o.RatesFor(s.Resolution).Contains(s.Hz)) s.Hz = 0;
@@ -3308,7 +3399,7 @@ namespace TvToggle
                 FillPresetCombo(clickA, names, s.ClickPresetA, 0);
                 FillPresetCombo(clickB, names, s.ClickPresetB, 1);
 
-                // every display TV Toggle knows; the chosen one, or the automatic choice
+                // every display Setup Switcher knows; the chosen one, or the automatic choice
                 var displays = new List<DisplayInfo>();
                 try { displays = Displays.Enumerate(); } catch { }
                 DisplayInfo target = Displays.ToggleTarget(displays, s.ToggleDisplay);
@@ -3446,13 +3537,13 @@ namespace TvToggle
             }
             if (d.Saved != null)
             {
-                sb.AppendLine("Saved settings (restored the next time TV Toggle turns it on)");
+                sb.AppendLine("Saved settings (restored the next time Setup Switcher turns it on)");
                 AppendState(sb, d.Saved, true);
                 forgetButton.Enabled = true;
             }
             else
             {
-                sb.AppendLine("Saved settings: none yet - they are saved when TV Toggle turns this display off.");
+                sb.AppendLine("Saved settings: none yet - they are saved when Setup Switcher turns this display off.");
             }
             details.Text = sb.ToString();
         }
