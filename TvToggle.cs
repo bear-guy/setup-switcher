@@ -8,6 +8,9 @@
 // Usage:  TvToggle.exe                 stay in the notification area (left-click = toggle, right-click = menu)
 //         TvToggle.exe toggle|on|off   switch the 3rd display once and exit
 //         TvToggle.exe on|off <ID>     turn one display on or off (IDs are shown by "status")
+//         TvToggle.exe set <ID> [3840x2160] [120Hz] [150%] [hdr=on|off]
+//                                      change the resolution, refresh rate, scale or HDR of a display
+//         TvToggle.exe modes [<ID>]    list the resolutions, refresh rates and scales of the displays
 //         TvToggle.exe preset <NAME>   apply a preset (displays, main display, audio devices)
 //         TvToggle.exe presets         list the presets
 //         TvToggle.exe status          list displays and saved settings
@@ -19,6 +22,7 @@
 //                    TV audio keep-alive settings (keepAudio, audioDevice, audioSignal)
 //   presets.ini      presets: displays to turn on/off, main display, default audio devices
 //   state\<ID>.txt   settings of each display, saved when TV Toggle turns it off
+//   state\<ID>.modes resolutions, refresh rates and scales of each display, remembered for presets
 //   audio-keepalive.log   what the TV audio keep-alive did
 
 using System;
@@ -259,6 +263,39 @@ namespace TvToggle
                         Out.Log("Preset applied: " + p.Name);
                         return 0;
                     }
+                    case "modes":
+                    {
+                        var sb = new StringBuilder();
+                        foreach (DisplayInfo d in Displays.Enumerate())
+                        {
+                            if (arg.Length > 0 && !string.Equals(arg, d.Key, StringComparison.OrdinalIgnoreCase)) continue;
+                            sb.AppendLine(d.Name + "  (ID " + d.Key + ", " + d.StatusText + ")");
+                            sb.AppendLine(Displays.ModesReport(d.Key));
+                        }
+                        Out.Show(sb.Length > 0 ? sb.ToString() : "No display with the ID " + arg + ".");
+                        return 0;
+                    }
+                    case "set":
+                    {
+                        // set <ID> [WIDTHxHEIGHT] [HZ hz] [SCALE%] [hdr=on|off]
+                        if (rest.Count == 0) throw new InvalidOperationException("Usage: TvToggle.exe set <ID> [3840x2160] [120Hz] [150%] [hdr=on|off]");
+                        string key = rest[0], res = "";
+                        int hz = 0, scale = 0, hdr = -1;
+                        for (int i = 1; i < rest.Count; i++)
+                        {
+                            string t = rest[i].Trim().ToLowerInvariant();
+                            int w, h, n;
+                            if (Displays.ParseResolution(t, out w, out h)) res = w + "x" + h;
+                            else if (t.EndsWith("hz") && int.TryParse(t.Substring(0, t.Length - 2), out n)) hz = n;
+                            else if (t.EndsWith("%") && int.TryParse(t.Substring(0, t.Length - 1), out n)) scale = n;
+                            else if (t == "hdr=on" || t == "hdr=off") hdr = t == "hdr=on" ? 1 : 0;
+                            else throw new InvalidOperationException("Not understood: " + rest[i]);
+                        }
+                        List<string> problems = Displays.ChangeSettings(key, res, hz, scale, hdr);
+                        if (problems.Count > 0) throw new InvalidOperationException(string.Join("\n", problems.ToArray()));
+                        Out.Log((Displays.DryRun ? "[validate only] " : "") + "Display settings changed.");
+                        return 0;
+                    }
                     case "presets":
                     {
                         var names = new List<string>();
@@ -270,7 +307,8 @@ namespace TvToggle
                     case "status": Out.Show(Displays.Report()); return 0;
                     case "save": Out.Show(Displays.SaveActiveExtras()); return 0;
                     default:
-                        Out.Show("Usage: TvToggle.exe [tray | toggle | on [ID] | off [ID] | preset NAME | presets | status | save] [--dry-run]");
+                        Out.Show("Usage: TvToggle.exe [tray | toggle | on [ID] | off [ID] | set ID [WxH] [HZhz] [SCALE%] [hdr=on|off] | " +
+                                 "modes [ID] | preset NAME | presets | status | save] [--dry-run]");
                         return 2;
                 }
             }
@@ -566,7 +604,7 @@ namespace TvToggle
     // ------------------------------------------------------------------------------------------
     // Turning 3rd displays on and off
     // ------------------------------------------------------------------------------------------
-    static class Displays
+    static partial class Displays
     {
         public static bool DryRun;
 
@@ -1469,6 +1507,7 @@ namespace TvToggle
             bool turnedOn = false;
             try { turnedOn = Presets.ApplyDisplays(p); }
             catch (Exception ex) { problems.Add(ex.Message); }
+            problems.AddRange(Presets.ApplySettings(p));
             lastPreset = p.Name;
             UpdateState();
 
@@ -1815,6 +1854,82 @@ namespace TvToggle
     }
 
     // ------------------------------------------------------------------------------------------
+    // "Keep these display settings?" - goes back by itself after 15 seconds, like Windows does,
+    // in case the new resolution or refresh rate leaves the screen black.
+    // ------------------------------------------------------------------------------------------
+    class KeepChangesForm : Form
+    {
+        int left = 15;
+        readonly Label countdown;
+        readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
+
+        KeepChangesForm()
+        {
+            Text = App.Name;
+            Font = SystemFonts.MessageBoxFont;
+            AutoScaleMode = AutoScaleMode.None;
+            float k;
+            using (Graphics g = CreateGraphics()) k = g.DpiX / 96f;
+            Func<int, int> S = v => (int)Math.Round(v * k);
+
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            MinimizeBox = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.CenterScreen;
+            ClientSize = new Size(S(440), S(130));
+
+            var title = new Label();
+            title.Text = "Keep these display settings?";
+            title.Font = new Font(Font.FontFamily, Font.Size * 1.25f, FontStyle.Bold);
+            title.AutoSize = true;
+            title.Location = new Point(S(16), S(14));
+
+            countdown = new Label();
+            countdown.AutoSize = true;
+            countdown.Location = new Point(S(16), S(48));
+
+            var keep = new Button();
+            keep.Text = "Keep changes";
+            keep.DialogResult = DialogResult.OK;
+            keep.Size = new Size(S(120), S(30));
+            keep.Location = new Point(ClientSize.Width - S(16 + 120 + 8 + 100), ClientSize.Height - S(44));
+
+            var revert = new Button();
+            revert.Text = "Revert";
+            revert.DialogResult = DialogResult.Cancel;
+            revert.Size = new Size(S(100), S(30));
+            revert.Location = new Point(ClientSize.Width - S(16 + 100), ClientSize.Height - S(44));
+
+            Controls.AddRange(new Control[] { title, countdown, keep, revert });
+            CancelButton = revert;
+            ActiveControl = revert;   // Enter on a black screen goes back
+
+            ShowCountdown();
+            timer.Interval = 1000;
+            timer.Tick += delegate
+            {
+                left--;
+                ShowCountdown();
+                if (left <= 0) { timer.Stop(); DialogResult = DialogResult.Cancel; }
+            };
+            Shown += delegate { timer.Start(); };
+            FormClosed += delegate { timer.Stop(); timer.Dispose(); };
+        }
+
+        void ShowCountdown()
+        {
+            countdown.Text = "Going back to the previous settings in " + left + " second" + (left == 1 ? "" : "s") + ".";
+        }
+
+        // true = keep the new settings
+        public static bool Ask(IWin32Window owner)
+        {
+            using (var f = new KeepChangesForm()) return f.ShowDialog(owner) == DialogResult.OK;
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
     // Properties window
     // ------------------------------------------------------------------------------------------
     class PropertiesForm : Form
@@ -1830,7 +1945,7 @@ namespace TvToggle
         readonly Control presetEditor;
         readonly TextBox presetName;
         readonly DataGridView presetGrid;
-        readonly DataGridViewComboBoxColumn colAction;
+        readonly DataGridViewComboBoxColumn colAction, colRes, colHz, colScale, colHdr;
         readonly DataGridViewCheckBoxColumn colMain;
         readonly ComboBox presetOut, presetIn;
         readonly Action<Preset> applyPreset;
@@ -1861,6 +1976,26 @@ namespace TvToggle
             public override string ToString() { return Label; }
         }
 
+        // An entry of a resolution / refresh rate / scale / HDR list. Value: "WxH" string or an
+        // int; null, 0 or -1 = "Don't change".
+        class Choice
+        {
+            public readonly string Text;
+            public readonly object Value;
+            public Choice(string text, object value) { Text = text; Value = value; }
+            public override string ToString() { return Text; }
+        }
+
+        const string KeepText = "Don't change";
+
+        // Displays tab: settings of the selected display
+        readonly FlowLayoutPanel modePanel;
+        readonly ComboBox modeRes, modeHz, modeScale, modeHdr;
+        string modeKey;
+        DisplayOptions modeOptions;
+        DisplayNow modeNow;
+        bool modeLoading;
+
         public PropertiesForm(Func<bool> isAutoStart, Action<bool> setAutoStart, Action<Preset> applyPreset)
         {
             this.isAutoStart = isAutoStart;
@@ -1874,7 +2009,7 @@ namespace TvToggle
             Func<int, int> S = v => (int)Math.Round(v * k);
 
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(S(900), S(620));
+            ClientSize = new Size(S(1120), S(640));
             MinimumSize = new Size(S(680), S(500));
             try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }
 
@@ -1922,8 +2057,9 @@ namespace TvToggle
             presetIntro.AutoSize = true;
             presetIntro.Dock = DockStyle.Fill;
             presetIntro.Margin = new Padding(0, 0, 0, S(8));
-            presetIntro.Text = "A preset turns displays on or off, picks the main display, and sets the default playback and " +
-                               "recording devices. Choose it from the tray menu, or run:  TvToggle.exe preset \"NAME\"";
+            presetIntro.Text = "A preset turns displays on or off, picks the main display, sets the resolution, refresh rate, " +
+                               "scale and HDR of each display, and the default playback and recording devices. Choose it from " +
+                               "the tray menu, or run:  TvToggle.exe preset \"NAME\"";
 
             var nameLabel = new Label();
             nameLabel.Text = "Name:";
@@ -1951,20 +2087,24 @@ namespace TvToggle
             var colName = new DataGridViewTextBoxColumn();
             colName.HeaderText = "Display";
             colName.ReadOnly = true;
-            colName.FillWeight = 46;
+            colName.FillWeight = 22;
             var colNow = new DataGridViewTextBoxColumn();
             colNow.HeaderText = "Now";
             colNow.ReadOnly = true;
-            colNow.FillWeight = 16;
+            colNow.FillWeight = 6;
             colAction = new DataGridViewComboBoxColumn();
-            colAction.HeaderText = "In this preset";
+            colAction.HeaderText = "On / off";
             colAction.Items.AddRange(ActOn, ActOff, ActKeep);
             colAction.FlatStyle = FlatStyle.Flat;
-            colAction.FillWeight = 22;
+            colAction.FillWeight = 13;
             colMain = new DataGridViewCheckBoxColumn();
-            colMain.HeaderText = "Main display";
-            colMain.FillWeight = 16;
-            presetGrid.Columns.AddRange(colName, colNow, colAction, colMain);
+            colMain.HeaderText = "Main";
+            colMain.FillWeight = 6;
+            colRes = SettingColumn("Resolution", 15);
+            colHz = SettingColumn("Refresh rate", 13);
+            colScale = SettingColumn("Scale", 17);
+            colHdr = SettingColumn("HDR", 13);
+            presetGrid.Columns.AddRange(colName, colNow, colAction, colMain, colRes, colHz, colScale, colHdr);
             presetGrid.CurrentCellDirtyStateChanged += delegate
             {
                 if (presetGrid.IsCurrentCellDirty) presetGrid.CommitEdit(DataGridViewDataErrorContexts.Commit);
@@ -2014,7 +2154,7 @@ namespace TvToggle
             pl.Dock = DockStyle.Fill;
             pl.ColumnCount = 2;
             pl.RowCount = 2;
-            pl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(230)));
+            pl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(190)));
             pl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             pl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             pl.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -2172,12 +2312,39 @@ namespace TvToggle
             var layout = new TableLayoutPanel();
             layout.Dock = DockStyle.Fill;
             layout.ColumnCount = 1;
-            layout.RowCount = 4;
+            layout.RowCount = 5;
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, S(190)));
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            layout.RowStyles.Add(new RowStyle(SizeType.Absolute, S(170)));
+            layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            // resolution / refresh rate / scale / HDR of the selected display
+            modeRes = ModeCombo(S, 150);
+            modeHz = ModeCombo(S, 90);
+            modeScale = ModeCombo(S, 150);
+            modeHdr = ModeCombo(S, 100);
+            modeRes.SelectedIndexChanged += delegate
+            {
+                if (modeLoading) return;
+                var hz = modeHz.SelectedItem as Choice;
+                FillRates(modeHz, modeOptions, ChoiceText(modeRes), hz != null ? hz.Value : null, false);
+            };
+            modePanel = new FlowLayoutPanel();
+            modePanel.Dock = DockStyle.Fill;
+            modePanel.AutoSize = true;
+            modePanel.WrapContents = true;
+            modePanel.Margin = new Padding(0, S(8), 0, 0);
+            modePanel.Controls.Add(ModeLabel("Resolution:", S));
+            modePanel.Controls.Add(modeRes);
+            modePanel.Controls.Add(ModeLabel("Refresh rate:", S));
+            modePanel.Controls.Add(modeHz);
+            modePanel.Controls.Add(ModeLabel("Scale:", S));
+            modePanel.Controls.Add(modeScale);
+            modePanel.Controls.Add(ModeLabel("HDR:", S));
+            modePanel.Controls.Add(modeHdr);
+            modePanel.Controls.Add(MakeButton("Apply", S, delegate { ApplyModeChanges(); }));
 
             var intro = new Label();
             intro.AutoSize = true;
@@ -2241,8 +2408,9 @@ namespace TvToggle
 
             layout.Controls.Add(intro, 0, 0);
             layout.Controls.Add(list, 0, 1);
-            layout.Controls.Add(details, 0, 2);
-            layout.Controls.Add(buttons, 0, 3);
+            layout.Controls.Add(modePanel, 0, 2);
+            layout.Controls.Add(details, 0, 3);
+            layout.Controls.Add(buttons, 0, 4);
             displaysPage.Controls.Add(layout);
 
             tabs.TabPages.Add(presetsPage);
@@ -2300,6 +2468,186 @@ namespace TvToggle
             f.Margin = new Padding(0, 0, 0, S(8));
             f.Controls.AddRange(controls);
             return f;
+        }
+
+        // ---- Resolution / refresh rate / scale / HDR lists ----
+
+        static ComboBox ModeCombo(Func<int, int> S, int width)
+        {
+            var c = new ComboBox();
+            c.DropDownStyle = ComboBoxStyle.DropDownList;
+            c.Width = S(width);
+            c.Margin = new Padding(0, 0, S(14), S(4));
+            return c;
+        }
+
+        static Label ModeLabel(string text, Func<int, int> S)
+        {
+            var l = new Label();
+            l.Text = text;
+            l.AutoSize = true;
+            l.Margin = new Padding(0, S(6), S(6), 0);
+            return l;
+        }
+
+        static string ResText(string res) { return res.Replace("x", " x "); }
+
+        static string ScaleText(int scale, DisplayOptions o)
+        {
+            return scale + "%" + (o != null && scale == o.RecommendedScale ? " (recommended)" : "");
+        }
+
+        // keep: start with "Don't change". The current value is added if the list doesn't have it.
+        static List<Choice> ResChoices(DisplayOptions o, string current, bool keep)
+        {
+            var l = new List<Choice>();
+            if (keep) l.Add(new Choice(KeepText, null));
+            if (o != null) foreach (string r in o.Resolutions) l.Add(new Choice(ResText(r), r));
+            if (!string.IsNullOrEmpty(current) && !l.Exists(c => SameValue(c.Value, current)))
+                l.Add(new Choice(ResText(current), current));
+            return l;
+        }
+
+        static List<Choice> RateChoices(DisplayOptions o, string res, int current, bool keep, bool addCurrent)
+        {
+            var l = new List<Choice>();
+            if (keep) l.Add(new Choice(KeepText, 0));
+            if (o != null) foreach (int hz in o.RatesFor(res)) l.Add(new Choice(hz + " Hz", hz));
+            if (addCurrent && current > 0 && !l.Exists(c => SameValue(c.Value, current)))
+                l.Add(new Choice(current + " Hz", current));
+            return l;
+        }
+
+        static List<Choice> ScaleChoices(DisplayOptions o, int current, bool keep)
+        {
+            var l = new List<Choice>();
+            if (keep) l.Add(new Choice(KeepText, 0));
+            if (o != null && o.Scales.Count > 0)
+                foreach (int s in o.Scales) l.Add(new Choice(ScaleText(s, o), s));
+            else
+                foreach (int s in Displays.ScaleSteps) if (s <= 300) l.Add(new Choice(s + "%", s));
+            if (current > 0 && !l.Exists(c => SameValue(c.Value, current))) l.Add(new Choice(current + "%", current));
+            return l;
+        }
+
+        static List<Choice> HdrChoices(DisplayOptions o, int current, bool keep)
+        {
+            var l = new List<Choice>();
+            if (keep) l.Add(new Choice(KeepText, -1));
+            if (o == null || o.HdrSupported || current == 1) l.Add(new Choice("On", 1));
+            l.Add(new Choice("Off", 0));
+            return l;
+        }
+
+        static bool SameValue(object a, object b)
+        {
+            if (a is int || b is int) return Equals(a, b);
+            return string.Equals(a as string ?? "", b as string ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+
+        static void SetChoices(ComboBox combo, List<Choice> items, object select)
+        {
+            combo.BeginUpdate();
+            combo.Items.Clear();
+            foreach (Choice c in items) combo.Items.Add(c);
+            combo.EndUpdate();
+            int i = items.FindIndex(c => SameValue(c.Value, select));
+            combo.SelectedIndex = i >= 0 ? i : (items.Count > 0 ? 0 : -1);
+        }
+
+        static string ChoiceText(ComboBox combo)
+        {
+            var c = combo.SelectedItem as Choice;
+            return c != null ? c.Value as string : null;
+        }
+
+        static int ChoiceInt(ComboBox combo, int none)
+        {
+            var c = combo.SelectedItem as Choice;
+            return c != null && c.Value is int ? (int)c.Value : none;
+        }
+
+        // the number at the start of "120 Hz" or "150% (recommended)"
+        static int LeadingInt(string s)
+        {
+            int i = 0;
+            while (i < s.Length && char.IsDigit(s[i])) i++;
+            int n;
+            return i > 0 && int.TryParse(s.Substring(0, i), out n) ? n : 0;
+        }
+
+        // ---- Displays tab: resolution / refresh rate / scale / HDR of the selected display ----
+
+        void FillRates(ComboBox combo, DisplayOptions o, string res, object current, bool keep)
+        {
+            int hz = current is int ? (int)current : 0;
+            List<Choice> items = RateChoices(o, res, hz, keep, false);
+            SetChoices(combo, items, items.Exists(c => SameValue(c.Value, hz)) ? (object)hz : (items.Count > 0 ? items[0].Value : 0));
+        }
+
+        void FillModeControls(DisplayInfo d)
+        {
+            modeLoading = true;
+            try
+            {
+                modeKey = null;
+                modeOptions = null;
+                modeNow = null;
+                if (d != null && d.Active)
+                {
+                    try
+                    {
+                        modeOptions = Displays.GetOptions(d.Key);
+                        modeNow = Displays.GetCurrent(d.Key);
+                    }
+                    catch
+                    {
+                        modeOptions = null;
+                        modeNow = null;
+                    }
+                }
+                bool ok = modeOptions != null && modeNow != null;
+                if (ok) modeKey = d.Key;
+                modePanel.Enabled = ok;
+                var none = new List<Choice>();
+                SetChoices(modeRes, ok ? ResChoices(modeOptions, modeNow.Resolution, false) : none, ok ? modeNow.Resolution : null);
+                SetChoices(modeHz, ok ? RateChoices(modeOptions, modeNow.Resolution, modeNow.Hz, false, true) : none, ok ? modeNow.Hz : 0);
+                SetChoices(modeScale, ok ? ScaleChoices(modeOptions, modeNow.Scale, false) : none, ok ? modeNow.Scale : 0);
+                SetChoices(modeHdr, ok ? HdrChoices(modeOptions, modeNow.Hdr, false) : none, ok ? modeNow.Hdr : -1);
+            }
+            finally
+            {
+                modeLoading = false;
+            }
+        }
+
+        void ApplyModeChanges()
+        {
+            if (modeKey == null || modeNow == null) return;
+            string key = modeKey;
+            DisplayNow before = modeNow;
+            string res = ChoiceText(modeRes) ?? "";
+            int hz = ChoiceInt(modeHz, 0), scale = ChoiceInt(modeScale, 0), hdr = ChoiceInt(modeHdr, -1);
+            if (res == before.Resolution && hz == before.Hz && scale == before.Scale && hdr == before.Hdr) return;
+
+            List<string> problems;
+            Cursor = Cursors.WaitCursor;
+            try { problems = Displays.ChangeSettings(key, res, hz, scale, hdr); }
+            catch (Exception ex) { problems = new List<string> { ex.Message }; }
+            finally { Cursor = Cursors.Default; }
+
+            // A new resolution or refresh rate may leave the display black: like Windows, go back
+            // unless it is confirmed.
+            DisplayNow after = null;
+            try { after = Displays.GetCurrent(key); } catch { }
+            if (after != null && (after.Resolution != before.Resolution || after.Hz != before.Hz) && !KeepChangesForm.Ask(this))
+            {
+                try { problems = Displays.ChangeSettings(key, before.Resolution, before.Hz, before.Scale, before.Hdr); }
+                catch (Exception ex) { problems = new List<string> { ex.Message }; }
+            }
+            if (problems.Count > 0)
+                MessageBox.Show(this, string.Join("\n", problems.ToArray()), App.Name, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            Reload();
         }
 
         // ---- Presets tab ----
@@ -2384,7 +2732,45 @@ namespace TvToggle
             string act = p.ActionFor(key);
             int i = presetGrid.Rows.Add(name, now, act == "on" ? ActOn : act == "off" ? ActOff : ActKeep,
                 string.Equals(p.Primary, key, StringComparison.OrdinalIgnoreCase));
-            presetGrid.Rows[i].Tag = key;
+            DataGridViewRow row = presetGrid.Rows[i];
+            row.Tag = key;
+
+            // resolution / refresh rate / scale / HDR: choices of this display (remembered while it is off)
+            DisplaySetup s;
+            if (!p.Setups.TryGetValue(key, out s)) s = new DisplaySetup();
+            DisplayOptions o = null;
+            try { o = Displays.GetOptions(key); } catch { }
+            SetCell(row.Cells[colRes.Index], ResChoices(o, s.Resolution, true), s.Resolution);
+            SetCell(row.Cells[colHz.Index], RateChoices(o, s.Resolution, s.Hz, true, true), s.Hz);
+            SetCell(row.Cells[colScale.Index], ScaleChoices(o, s.Scale, true), s.Scale);
+            SetCell(row.Cells[colHdr.Index], HdrChoices(o, s.Hdr, true), s.Hdr);
+
+            // a display the preset turns off keeps its settings
+            bool off = act == "off";
+            foreach (var col in new DataGridViewColumn[] { colRes, colHz, colScale, colHdr })
+            {
+                DataGridViewCell cell = row.Cells[col.Index];
+                cell.ReadOnly = off;
+                cell.Style.ForeColor = off ? SystemColors.GrayText : SystemColors.ControlText;
+            }
+        }
+
+        static DataGridViewComboBoxColumn SettingColumn(string header, int weight)
+        {
+            var c = new DataGridViewComboBoxColumn();
+            c.HeaderText = header;
+            c.FlatStyle = FlatStyle.Flat;
+            c.FillWeight = weight;
+            return c;
+        }
+
+        static void SetCell(DataGridViewCell cell, List<Choice> items, object value)
+        {
+            var combo = (DataGridViewComboBoxCell)cell;
+            combo.Items.Clear();
+            foreach (Choice c in items) combo.Items.Add(c.Text);
+            int i = items.FindIndex(c => SameValue(c.Value, value));
+            combo.Value = items[i >= 0 ? i : 0].Text;
         }
 
         void FillAudioCombo(ComboBox combo, int flow, string selected)
@@ -2438,6 +2824,26 @@ namespace TvToggle
                 {
                     p.Primary = "";
                 }
+            }
+            else if (e.ColumnIndex == colRes.Index || e.ColumnIndex == colHz.Index ||
+                     e.ColumnIndex == colScale.Index || e.ColumnIndex == colHdr.Index)
+            {
+                string v = row.Cells[e.ColumnIndex].Value as string ?? KeepText;
+                bool keep = v == KeepText;
+                DisplaySetup s = p.SetupFor(key);
+                if (e.ColumnIndex == colRes.Index)
+                {
+                    int w, h;
+                    s.Resolution = !keep && Displays.ParseResolution(v, out w, out h) ? w + "x" + h : "";
+                    // a refresh rate the new resolution doesn't have: let TV Toggle pick one
+                    DisplayOptions o = null;
+                    try { o = Displays.GetOptions(key); } catch { }
+                    if (s.Hz > 0 && o != null && !o.RatesFor(s.Resolution).Contains(s.Hz)) s.Hz = 0;
+                }
+                else if (e.ColumnIndex == colHz.Index) s.Hz = keep ? 0 : LeadingInt(v);
+                else if (e.ColumnIndex == colScale.Index) s.Scale = keep ? 0 : LeadingInt(v);
+                else s.Hdr = v == "On" ? 1 : v == "Off" ? 0 : -1;
+                if (s.IsEmpty) p.Setups.Remove(key);
             }
             else return;
 
@@ -2802,15 +3208,21 @@ namespace TvToggle
         {
             forgetButton.Enabled = false;
             turnOnButton.Enabled = turnOffButton.Enabled = false;
-            if (list.SelectedItems.Count == 0) { details.Text = "Select a display to see its details."; return; }
+            if (list.SelectedItems.Count == 0)
+            {
+                FillModeControls(null);
+                details.Text = "Select a display to see its details.";
+                return;
+            }
             var d = list.SelectedItems[0].Tag as DisplayInfo;
             if (d == null) return;
             turnOnButton.Enabled = d.Connected && !d.Active;
             turnOffButton.Enabled = d.Active;
+            FillModeControls(d);
 
             var sb = new StringBuilder();
             sb.AppendLine(d.Name + "   (ID " + d.Key + ")");
-            sb.AppendLine("Role:          " + (d.IsMain ? "Main display - always stays on" : "3rd display - turned on/off by TV Toggle"));
+            sb.AppendLine("Role:          " + (d.IsMain ? "Main display - the toggle leaves it on" : "3rd display - turned on/off by the toggle"));
             sb.AppendLine("Status:        " + d.StatusText + (d.Connected ? "  via " + Displays.OutputName(d.OutputTech) : ""));
             if (d.DevicePath.Length > 0) sb.AppendLine("Device path:   " + d.DevicePath);
             sb.AppendLine();

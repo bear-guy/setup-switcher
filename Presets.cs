@@ -9,6 +9,21 @@ using System.Text;
 
 namespace TvToggle
 {
+    // Resolution, refresh rate, scale and HDR a preset sets for one display ("" / 0 / -1 = don't change)
+    class DisplaySetup
+    {
+        public string Resolution = "";
+        public int Hz, Scale;
+        public int Hdr = -1;
+
+        public bool IsEmpty
+        {
+            get { return Resolution.Length == 0 && Hz <= 0 && Scale <= 0 && Hdr < 0; }
+        }
+
+        public DisplaySetup Clone() { return (DisplaySetup)MemberwiseClone(); }
+    }
+
     class Preset
     {
         public string Name = "";
@@ -17,8 +32,17 @@ namespace TvToggle
         public string Primary = "";   // display ID that becomes the main display ("" = don't change)
         public string AudioOut = "";  // default playback device ("" = don't change)
         public string AudioIn = "";   // default recording device ("" = don't change)
+        public readonly Dictionary<string, DisplaySetup> Setups =
+            new Dictionary<string, DisplaySetup>(StringComparer.OrdinalIgnoreCase);   // per display ID
 
         public override string ToString() { return Name; }
+
+        public DisplaySetup SetupFor(string key)
+        {
+            DisplaySetup s;
+            if (!Setups.TryGetValue(key, out s)) { s = new DisplaySetup(); Setups[key] = s; }
+            return s;
+        }
 
         // "on", "off" or "" (don't change) for one display
         public string ActionFor(string key)
@@ -46,6 +70,7 @@ namespace TvToggle
             p.Primary = Primary;
             p.AudioOut = AudioOut;
             p.AudioIn = AudioIn;
+            foreach (var kv in Setups) p.Setups[kv.Key] = kv.Value.Clone();
             return p;
         }
 
@@ -89,6 +114,23 @@ namespace TvToggle
                 if (cur == null || eq <= 0) continue;
                 string k = t.Substring(0, eq).Trim().ToLowerInvariant();
                 string v = t.Substring(eq + 1).Trim();
+                int dot = k.IndexOf('.');
+                if (dot > 0)
+                {
+                    // per display: res.<ID>, hz.<ID>, scale.<ID>, hdr.<ID>
+                    string id = t.Substring(dot + 1, eq - dot - 1).Trim();
+                    if (id.Length == 0 || v.Length == 0) continue;
+                    DisplaySetup s = cur.SetupFor(id);
+                    int n, w, h;
+                    switch (k.Substring(0, dot))
+                    {
+                        case "res": if (Displays.ParseResolution(v, out w, out h)) s.Resolution = w + "x" + h; break;
+                        case "hz": if (int.TryParse(v, out n) && n > 0) s.Hz = n; break;
+                        case "scale": if (int.TryParse(v.TrimEnd('%'), out n) && n > 0) s.Scale = n; break;
+                        case "hdr": if (v == "on" || v == "off") s.Hdr = v == "on" ? 1 : 0; break;
+                    }
+                    continue;
+                }
                 switch (k)
                 {
                     case "on": cur.On.AddRange(Ids(v)); break;
@@ -108,7 +150,9 @@ namespace TvToggle
             sb.AppendLine("#   on / off   displays (IDs) to turn on / off; displays not listed stay as they are");
             sb.AppendLine("#   primary    display that becomes the Windows main display");
             sb.AppendLine("#   audioOut   default playback device;  audioIn  default recording device");
-            sb.AppendLine("# An empty value means \"don't change\".");
+            sb.AppendLine("#   res.<ID> / hz.<ID> / scale.<ID> / hdr.<ID>   resolution, refresh rate, scale (%) and HDR (on/off)");
+            sb.AppendLine("#              of a display, set when it is on");
+            sb.AppendLine("# An empty or missing value means \"don't change\".");
             foreach (Preset p in list)
             {
                 sb.AppendLine();
@@ -118,6 +162,16 @@ namespace TvToggle
                 sb.AppendLine("primary=" + p.Primary);
                 sb.AppendLine("audioOut=" + p.AudioOut);
                 sb.AppendLine("audioIn=" + p.AudioIn);
+                var ids = new List<string>(p.Setups.Keys);
+                ids.Sort(StringComparer.OrdinalIgnoreCase);
+                foreach (string id in ids)
+                {
+                    DisplaySetup s = p.Setups[id];
+                    if (s.Resolution.Length > 0) sb.AppendLine("res." + id + "=" + s.Resolution);
+                    if (s.Hz > 0) sb.AppendLine("hz." + id + "=" + s.Hz);
+                    if (s.Scale > 0) sb.AppendLine("scale." + id + "=" + s.Scale);
+                    if (s.Hdr >= 0) sb.AppendLine("hdr." + id + "=" + (s.Hdr == 1 ? "on" : "off"));
+                }
             }
             File.WriteAllText(FilePath, sb.ToString(), new UTF8Encoding(true));
         }
@@ -146,6 +200,17 @@ namespace TvToggle
                 else if (d.Connected) p.Off.Add(d.Key);
             }
             p.Primary = Displays.PrimaryKey() ?? "";
+            foreach (string key in p.On)
+            {
+                DisplayNow now;
+                try { now = Displays.GetCurrent(key); } catch { now = null; }
+                if (now == null) continue;
+                DisplaySetup s = p.SetupFor(key);
+                s.Resolution = now.Resolution;
+                s.Hz = now.Hz;
+                s.Scale = now.Scale;
+                s.Hdr = now.Hdr;
+            }
             try { p.AudioOut = AudioDevices.DefaultName(AudioDevices.Output) ?? ""; } catch { }
             try { p.AudioIn = AudioDevices.DefaultName(AudioDevices.Input) ?? ""; } catch { }
             return p;
@@ -203,13 +268,37 @@ namespace TvToggle
             return problems;
         }
 
-        // Displays first, then audio. Returns the problems, or an empty list.
+        // Resolution, refresh rate, scale and HDR of the displays that are on. Returns the problems.
+        public static List<string> ApplySettings(Preset p)
+        {
+            var problems = new List<string>();
+            foreach (var kv in p.Setups)
+            {
+                DisplaySetup s = kv.Value;
+                if (s.IsEmpty || p.ActionFor(kv.Key) == "off") continue;
+                try
+                {
+                    if (Displays.GetCurrent(kv.Key) == null)
+                    {
+                        if (Displays.DryRun) Out.Log("[validate] " + kv.Key + " is off now; its settings would be set after turning it on");
+                        else if (p.ActionFor(kv.Key) == "on") problems.Add(kv.Key + " is not on, so its settings were not changed.");
+                        continue;
+                    }
+                    problems.AddRange(Displays.ChangeSettings(kv.Key, s.Resolution, s.Hz, s.Scale, s.Hdr));
+                }
+                catch (Exception ex) { problems.Add(ex.Message); }
+            }
+            return problems;
+        }
+
+        // Displays first, then their settings, then audio. Returns the problems, or an empty list.
         public static List<string> Apply(Preset p)
         {
             var problems = new List<string>();
             bool turnedOn = false;
             try { turnedOn = ApplyDisplays(p); }
             catch (Exception ex) { problems.Add(ex.Message); }
+            problems.AddRange(ApplySettings(p));
             problems.AddRange(ApplyAudio(p, turnedOn));
             return problems;
         }
